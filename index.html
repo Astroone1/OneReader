@@ -1123,6 +1123,8 @@
 
     // 返回书库：浮窗「返回书库」与 Esc 共用同一套收尾逻辑
     function goBackToLibrary() {
+      // 离开阅读器：跨页逻辑选区不再有效
+      clearContinuation();
       clearTimeout(saveProgressTimer);
       if (state.currentBook) {
         saveQuickProgress(state.currentBook);
@@ -2204,6 +2206,345 @@
     // ==================== 笔记：划线弹窗 ====================
     let pendingSelection = null;
 
+    // ==================== 跨页连续划选（逻辑选区） ====================
+    // 选区改用「原始文本块索引 _bi + 块内字符偏移」记录，不再依附即将被销毁的分页 DOM。
+    // 翻页替换 DOM 后仍能恢复选区、从新页页首（或页尾）继续，并从原文直接导出连续摘抄。
+    let contSel = null; // { start:{bi,off}, end:{bi,off}, pending:boolean, lastActiveAt:number, justRestoredAt:number }
+
+    function cmpLogicPoint(a, b) {
+      return (a.bi - b.bi) || (a.off - b.off);
+    }
+
+    // DOM 选区端点 → 原文坐标（块索引 + 块内字符偏移，已含分页片段的 data-s 起点）
+    function pointOfSelectionEndpoint(container, offset) {
+      const viewport = $('reader-content-viewport');
+      if (!viewport || !container) return null;
+      if (!(container === viewport || viewport.contains(container))) return null;
+      const el = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
+      if (!el || !el.closest) return null;
+      const host = el.closest('[data-bi]');
+      if (!host) return null;
+      const bi = parseInt(host.getAttribute('data-bi'), 10);
+      if (Number.isNaN(bi) || bi < 0) return null;
+      const base = Number(host.getAttribute('data-s')) || 0;
+      if (container === host) {
+        // 端点落在块元素本身：按孩子索引换算块内偏移
+        let off = 0;
+        const children = Array.from(host.childNodes);
+        const stop = Math.max(0, Math.min(offset, children.length));
+        for (let i = 0; i < stop; i++) {
+          const c = children[i];
+          off += c.nodeType === Node.TEXT_NODE ? (c.nodeValue || '').length : (c.textContent || '').length;
+        }
+        return { bi, off: base + off };
+      }
+      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      let total = 0;
+      let node;
+      while ((node = walker.nextNode())) {
+        const len = (node.nodeValue || '').length;
+        if (node === container) {
+          return { bi, off: base + total + Math.max(0, Math.min(offset, len)) };
+        }
+        total += len;
+      }
+      // 端点是块内元素（mark / span 等）
+      if (container.nodeType === Node.ELEMENT_NODE && host.contains(container)) {
+        let before = 0;
+        const walker2 = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+        let n2;
+        while ((n2 = walker2.nextNode())) {
+          if (container.contains(n2)) return { bi, off: base + before };
+          before += (n2.nodeValue || '').length;
+        }
+      }
+      return null;
+    }
+
+    function logicFromSelection() {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+      const range = sel.getRangeAt(0);
+      const a = pointOfSelectionEndpoint(range.startContainer, range.startOffset);
+      const b = pointOfSelectionEndpoint(range.endContainer, range.endOffset);
+      if (!a || !b) return null;
+      return cmpLogicPoint(a, b) <= 0 ? { start: a, end: b } : { start: b, end: a };
+    }
+
+    // 原文区间 → 摘抄文本：同一原文段内直接切片，跨段按原文顺序换行拼接
+    function quoteFromLogicRange(a, b) {
+      const book = state.currentBook;
+      const blocks = (book && book.rawBlocks) || [];
+      if (!blocks.length || !a || !b) return '';
+      const textAt = i => {
+        const blk = blocks[i];
+        return blk && blk.type !== 'img' ? String(blk.text || '') : '';
+      };
+      const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+      const A = clamp(a.bi, 0, blocks.length - 1);
+      const B = clamp(b.bi, 0, blocks.length - 1);
+      if (A > B) return '';
+      if (A === B) {
+        const t = textAt(A);
+        return t.slice(clamp(a.off, 0, t.length), clamp(b.off, 0, t.length));
+      }
+      const parts = [textAt(A).slice(clamp(a.off, 0, textAt(A).length))];
+      for (let i = A + 1; i < B; i++) {
+        const t = textAt(i);
+        if (t) parts.push(t);
+      }
+      const lastText = textAt(B);
+      parts.push(lastText.slice(0, clamp(b.off, 0, lastText.length)));
+      return parts.filter(p => p.length > 0).join('\n');
+    }
+
+    // 原文坐标 → 当前页 DOM 位置（同段跨页拆分的多个片段按 data-s 定位）
+    function domPointFromLogic(p) {
+      const viewport = $('reader-content-viewport');
+      if (!viewport || !p) return null;
+      const hosts = viewport.querySelectorAll(`[data-bi="${p.bi}"]`);
+      for (const host of hosts) {
+        const base = Number(host.getAttribute('data-s')) || 0;
+        const len = (host.textContent || '').length;
+        if (p.off < base || p.off > base + len) continue;
+        let remaining = p.off - base;
+        const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+        let node;
+        let last = null;
+        while ((node = walker.nextNode())) {
+          const l = (node.nodeValue || '').length;
+          if (remaining <= l) return { node, offset: remaining };
+          remaining -= l;
+          last = node;
+        }
+        if (last) return { node: last, offset: (last.nodeValue || '').length };
+      }
+      return null;
+    }
+
+    function pageFirstDomPoint() {
+      const leaves = state.readerConfig.viewMode === 'dual'
+        ? [$('page-left'), $('page-right')]
+        : [$('page-left')];
+      for (const leaf of leaves) {
+        if (!leaf) continue;
+        const hosts = leaf.querySelectorAll('[data-bi]');
+        for (const host of hosts) {
+          const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+          const first = walker.nextNode();
+          if (first && (first.nodeValue || '').length) return { node: first, offset: 0 };
+        }
+      }
+      return null;
+    }
+
+    function pageLastDomPoint() {
+      const leaves = state.readerConfig.viewMode === 'dual'
+        ? [$('page-right'), $('page-left')]
+        : [$('page-left')];
+      for (const leaf of leaves) {
+        if (!leaf) continue;
+        const hosts = leaf.querySelectorAll('[data-bi]');
+        for (let i = hosts.length - 1; i >= 0; i--) {
+          const walker = document.createTreeWalker(hosts[i], NodeFilter.SHOW_TEXT);
+          let node;
+          let last = null;
+          while ((node = walker.nextNode())) {
+            if ((node.nodeValue || '').length) last = node;
+          }
+          if (last) return { node: last, offset: (last.nodeValue || '').length };
+        }
+      }
+      return null;
+    }
+
+    function pageFirstLogicPoint() {
+      const leaves = state.readerConfig.viewMode === 'dual'
+        ? [$('page-left'), $('page-right')]
+        : [$('page-left')];
+      for (const leaf of leaves) {
+        if (!leaf) continue;
+        const host = leaf.querySelector('[data-bi]');
+        if (!host) continue;
+        const bi = parseInt(host.getAttribute('data-bi'), 10);
+        if (Number.isNaN(bi)) continue;
+        return { bi, off: Number(host.getAttribute('data-s')) || 0 };
+      }
+      return null;
+    }
+
+    function applyDomSelection(anchor, focus, collapsed) {
+      if (!anchor) return false;
+      const sel = window.getSelection();
+      if (!sel) return false;
+      try {
+        if (collapsed || !focus) {
+          if (sel.setBaseAndExtent) {
+            sel.setBaseAndExtent(anchor.node, anchor.offset, anchor.node, anchor.offset);
+          } else {
+            sel.removeAllRanges();
+            const r = document.createRange();
+            r.setStart(anchor.node, anchor.offset);
+            r.collapse(true);
+            sel.addRange(r);
+          }
+        } else if (sel.setBaseAndExtent) {
+          sel.setBaseAndExtent(anchor.node, anchor.offset, focus.node, focus.offset);
+        } else {
+          sel.removeAllRanges();
+          const r = document.createRange();
+          r.setStart(anchor.node, anchor.offset);
+          r.setEnd(focus.node, focus.offset);
+          sel.addRange(r);
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function caretLogicFromPoint(x, y) {
+      if (!document.caretRangeFromPoint && !document.caretPositionFromPoint) return null;
+      let node = null, off = 0;
+      try {
+        if (document.caretRangeFromPoint) {
+          const r = document.caretRangeFromPoint(x, y);
+          if (r) { node = r.startContainer; off = r.startOffset; }
+        } else {
+          const p = document.caretPositionFromPoint(x, y);
+          if (p) { node = p.offsetNode; off = p.offset; }
+        }
+      } catch (e) {
+        return null;
+      }
+      if (!node) return null;
+      return pointOfSelectionEndpoint(node, off);
+    }
+
+    // 翻页前固化：把原生选区存成原文区间（pending），DOM 销毁也不丢
+    function captureContinuationSnapshot() {
+      const now = Date.now();
+      const logic = logicFromSelection();
+      if (logic) {
+        if (contSel && contSel.pending && contSel.start) {
+          contSel = { start: contSel.start, end: logic.end, pending: true, lastActiveAt: now };
+        } else {
+          contSel = { start: logic.start, end: logic.end, pending: true, lastActiveAt: now };
+        }
+        return true;
+      }
+      // 点击翻页时浏览器可能已清掉选区：刚划选过的跨页/长选区仍然有效
+      if (contSel && contSel.lastActiveAt && now - contSel.lastActiveAt < 8000) {
+        const spansBlocks = contSel.start && contSel.end && contSel.start.bi !== contSel.end.bi;
+        const longEnough = contSel.start && contSel.end &&
+          contSel.end.bi === contSel.start.bi &&
+          (contSel.end.off - contSel.start.off) >= 10;
+        if (spansBlocks || longEnough) {
+          contSel = { start: contSel.start, end: contSel.end, pending: true, lastActiveAt: now };
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // 翻页后恢复：当前页能显示的部分重建原生选区；跨页部分靠 contSel 记录
+    function restoreContinuationAfterTurn(dir) {
+      if (!contSel || !contSel.pending) return;
+      contSel.justRestoredAt = Date.now();
+      // 记录这次“显示用选区”的身份：selectionchange 里据此跳过自己触发的那一次，
+      // 而不是用时间窗口——否则翻页后立刻继续拖选会被误吞。
+      const display = (a, b, collapsed) => {
+        if (!applyDomSelection(a, b, collapsed)) return;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount) return;
+        contSel.selfSel = {
+          an: sel.anchorNode, ao: sel.anchorOffset,
+          fn: sel.focusNode, fo: sel.focusOffset
+        };
+      };
+      const a = domPointFromLogic(contSel.start);
+      const b = domPointFromLogic(contSel.end);
+      if (a && b) { display(a, b); return; }
+      if (a) {
+        const last = pageLastDomPoint();
+        if (last) display(a, last);
+        return;
+      }
+      if (b) {
+        const first = pageFirstDomPoint();
+        if (first) display(first, b);
+        return;
+      }
+      // 选区全在前页：续选点落到新页页首（向后翻）或页尾（向前翻）
+      const point = dir > 0 ? pageFirstDomPoint() : pageLastDomPoint();
+      if (point) display(point, point, true);
+    }
+
+    // 用户继续拖选时，把新的原生选区合并回跨页逻辑选区
+    function syncContinuationFromSelection() {
+      const sel = window.getSelection();
+      // 我们自己恢复出来的显示选区不算用户操作，跳过它触发的那一次
+      if (sel && contSel && contSel.selfSel) {
+        const s = contSel.selfSel;
+        if (sel.anchorNode === s.an && sel.anchorOffset === s.ao &&
+            sel.focusNode === s.fn && sel.focusOffset === s.fo) {
+          contSel = { ...contSel, selfSel: null };
+          return;
+        }
+      }
+      const logic = logicFromSelection();
+      if (!logic) return;
+      const now = Date.now();
+      if (!contSel || !contSel.pending) {
+        contSel = { start: logic.start, end: logic.end, pending: false, lastActiveAt: now };
+        return;
+      }
+      const first = pageFirstLogicPoint();
+      const atPageStart = Boolean(first &&
+        logic.start.bi === first.bi &&
+        logic.start.off <= first.off + 1);
+      const sameAnchor = Boolean(contSel.start && cmpLogicPoint(logic.start, contSel.start) === 0);
+      if (atPageStart || sameAnchor) {
+        contSel = { start: contSel.start, end: logic.end, pending: true, lastActiveAt: now, selfSel: null };
+      } else {
+        contSel = { start: logic.start, end: logic.end, pending: false, lastActiveAt: now, selfSel: null };
+      }
+    }
+
+    function clearContinuation() {
+      contSel = null;
+    }
+
+    // 跨页逻辑选区 → 可直接交给划线弹窗的 pendingSelection
+    function contSelectionInfo() {
+      if (!contSel || !contSel.pending || !contSel.start || !contSel.end) return null;
+      const quote = quoteFromLogicRange(contSel.start, contSel.end);
+      if (!quote) return null;
+      let rect = null;
+      const anchor = domPointFromLogic(contSel.end) || domPointFromLogic(contSel.start) || pageFirstDomPoint();
+      if (anchor) {
+        try {
+          const r = document.createRange();
+          r.setStart(anchor.node, anchor.offset);
+          r.collapse(true);
+          const cr = r.getClientRects && r.getClientRects();
+          if (cr && cr.length) rect = cr[cr.length - 1];
+          else {
+            const br = r.getBoundingClientRect();
+            if (br && (br.width || br.height)) rect = br;
+          }
+        } catch (e) {}
+      }
+      if (!rect) {
+        const viewport = $('reader-content-viewport');
+        const vp = viewport ? viewport.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+        const cx = vp.left + vp.width / 2;
+        const cy = vp.top + vp.height * 0.55;
+        rect = { left: cx, top: cy, right: cx, bottom: cy, width: 1, height: 1 };
+      }
+      return { quote, blockIndex: contSel.start.bi, rect };
+    }
+
     function buildColorDots(container, activeKey, onPick) {
       container.innerHTML = '';
       HIGHLIGHT_COLORS.forEach(c => {
@@ -2321,14 +2662,28 @@
       const spine = frag.querySelector && frag.querySelector('#dual-page-spine');
       if (spine) spine.remove();
 
+      // 摘抄按原始内容块（data-bi）合并，而不是按分页后的 DOM 节点合并。
+      // 同一原始段落被分页拆成多个 <p> 时，各片段仍有相同的 data-bi，
+      // 因此跨页片段会直接拼接；不同原始段落则保留换行。
       const blockTags = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'LI', 'BLOCKQUOTE']);
       const blocks = [];
       let inlineBuf = '';
 
       const flushInline = () => {
-        if (inlineBuf.length > 0) {
-          blocks.push(inlineBuf);
-          inlineBuf = '';
+        // 分页容器之间的格式化空白不是原文内容。
+        if (inlineBuf.trim().length > 0) {
+          blocks.push({ key: null, text: inlineBuf });
+        }
+        inlineBuf = '';
+      };
+
+      const appendBlock = (key, text) => {
+        if (!text) return;
+        const last = blocks[blocks.length - 1];
+        if (key !== null && last && last.key === key) {
+          last.text += text;
+        } else {
+          blocks.push({ key, text });
         }
       };
 
@@ -2341,10 +2696,17 @@
         if (node.nodeType !== Node.ELEMENT_NODE) return;
         if (node.id === 'dual-page-spine') return;
 
+        // 阅读器分页生成的片段保留原始块索引。相同索引意味着同一段原文，
+        // 即使分处左右页，也不应在摘抄中插入换行。
+        if (node.hasAttribute && node.hasAttribute('data-bi')) {
+          flushInline();
+          appendBlock(`bi:${node.getAttribute('data-bi')}`, node.textContent || '');
+          return;
+        }
+
         if (blockTags.has(node.tagName)) {
           flushInline();
-          const txt = node.textContent || '';
-          if (txt.length > 0) blocks.push(txt);
+          appendBlock(`dom:${blocks.length}`, node.textContent || '');
           return;
         }
         for (const child of node.childNodes) walk(child);
@@ -2354,127 +2716,96 @@
       flushInline();
 
       if (!blocks.length) return range.toString();
-
-      if (blocks.length >= 2 && state.currentBook && state.readerConfig.viewMode === 'dual') {
-        const pages = state.currentBook.pages || [];
-        const rightPage = pages[state.currentPageIndex + 1] || [];
-        const firstRightBlock = rightPage[0];
-        if (firstRightBlock && firstRightBlock.splitFrom) {
-          const leafL = $('page-left');
-          const leafR = $('page-right');
-          const spansBoth = leafL && leafR &&
-            (leafL.contains(range.startContainer) || range.startContainer === leafL) &&
-            (leafR.contains(range.endContainer) || range.endContainer === leafR);
-          if (spansBoth) {
-            const leftWrapper = frag.querySelector && frag.querySelector('#page-left-wrapper');
-            const rightWrapper = frag.querySelector && frag.querySelector('#page-right-wrapper');
-            if (leftWrapper && rightWrapper) {
-              const collectFrom = root => {
-                const arr = [];
-                let buf = '';
-                const f = () => { if (buf.length > 0) { arr.push(buf); buf = ''; } };
-                const w = n => {
-                  if (n.nodeType === Node.TEXT_NODE) { buf += n.nodeValue || ''; return; }
-                  if (n.nodeType !== Node.ELEMENT_NODE) return;
-                  if (blockTags.has(n.tagName)) { f(); if ((n.textContent || '').length > 0) arr.push(n.textContent); return; }
-                  for (const c of n.childNodes) w(c);
-                };
-                for (const c of root.childNodes) w(c);
-                f();
-                return arr;
-              };
-              const leftArr = collectFrom(leftWrapper);
-              const rightArr = collectFrom(rightWrapper);
-              if (leftArr.length && rightArr.length) {
-                const leftDomBlocks = leafL.querySelectorAll('p, h2, h3, li');
-                const rightDomBlocks = leafR.querySelectorAll('p, h2, h3, li');
-                const lastLeftDom = leftDomBlocks[leftDomBlocks.length - 1];
-                const firstRightDom = rightDomBlocks[0];
-                const touchesLeftEnd = lastLeftDom && range.intersectsNode(lastLeftDom);
-                const touchesRightStart = firstRightDom && range.intersectsNode(firstRightDom);
-                if (touchesLeftEnd && touchesRightStart) {
-                  leftArr[leftArr.length - 1] = leftArr[leftArr.length - 1] + rightArr[0];
-                  rightArr.shift();
-                  return leftArr.concat(rightArr).join('\n');
-                }
-              }
-            }
-          }
-        }
-      }
-
-      return blocks.join('\n');
+      return blocks.map(block => block.text).join('\n');
     }
 
     function captureSelection() {
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
-
-      const range = sel.getRangeAt(0);
       const viewport = $('reader-content-viewport');
-      const leafL = $('page-left'), leafR = $('page-right');
       if (!viewport) return null;
+      const sel = window.getSelection();
 
-      const startIn = viewport.contains(range.startContainer);
-      const endIn = viewport.contains(range.endContainer);
-      if (!startIn || !endIn) return null;
+      // 跨页连续划选：pending 逻辑选区优先，它包含翻页前已选中的原文区间。
+      // 没有 pending 时退回当前原生选区映射。
+      let logic = null;
+      if (contSel && contSel.pending && contSel.start && contSel.end) {
+        logic = { start: contSel.start, end: contSel.end };
+      }
+      if (!logic) logic = logicFromSelection();
+      if (!logic) return null;
 
-      const quote = extractExactRangeText(range);
+      // 摘抄直接来自原文区间：同一原文段跨页拆分时天然连续，不再依赖 DOM 片段拼接
+      const quote = (() => {
+        const q = quoteFromLogicRange(logic.start, logic.end);
+        if (q && q.length) return q;
+        if (sel && !sel.isCollapsed && sel.rangeCount) {
+          const r = sel.getRangeAt(0);
+          if (viewport.contains(r.startContainer) && viewport.contains(r.endContainer)) {
+            return extractExactRangeText(r);
+          }
+        }
+        return '';
+      })();
       if (!quote || quote.length < 1) return null;
 
       let rect = null;
-      const clientRects = range.getClientRects();
-      const spansDualPages = leafL && leafR &&
-        (leafL.contains(range.startContainer) || range.startContainer === leafL) &&
-        (leafR.contains(range.endContainer) || range.endContainer === leafR);
+      if (sel && !sel.isCollapsed && sel.rangeCount) {
+        const range = sel.getRangeAt(0);
+        const leafL = $('page-left'), leafR = $('page-right');
+        const clientRects = range.getClientRects();
+        const spansDualPages = leafL && leafR &&
+          (leafL.contains(range.startContainer) || range.startContainer === leafL) &&
+          (leafR.contains(range.endContainer) || range.endContainer === leafR);
 
-      if (spansDualPages && clientRects && clientRects.length) {
-        for (let i = clientRects.length - 1; i >= 0; i--) {
-          const r = clientRects[i];
-          if (r.width > 0 || r.height > 0) {
-            rect = r;
-            break;
+        if (spansDualPages && clientRects && clientRects.length) {
+          for (let i = clientRects.length - 1; i >= 0; i--) {
+            const r = clientRects[i];
+            if (r.width > 0 || r.height > 0) {
+              rect = r;
+              break;
+            }
+          }
+        }
+
+        if (!rect) {
+          const bRect = range.getBoundingClientRect();
+          if (bRect && (bRect.width || bRect.height)) {
+            rect = bRect;
+          } else if (clientRects && clientRects.length) {
+            let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+            for (const r of clientRects) {
+              if (!r.width && !r.height) continue;
+              left = Math.min(left, r.left); top = Math.min(top, r.top);
+              right = Math.max(right, r.right); bottom = Math.max(bottom, r.bottom);
+            }
+            if (isFinite(left)) rect = { left, top, right, bottom, width: right - left, height: bottom - top };
           }
         }
       }
-
-      if (!rect) {
-        const bRect = range.getBoundingClientRect();
-        if (bRect && (bRect.width || bRect.height)) {
-          rect = bRect;
-        } else if (clientRects && clientRects.length) {
-          let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-          for (const r of clientRects) {
-            if (!r.width && !r.height) continue;
-            left = Math.min(left, r.left); top = Math.min(top, r.top);
-            right = Math.max(right, r.right); bottom = Math.max(bottom, r.bottom);
-          }
-          if (isFinite(left)) rect = { left, top, right, bottom, width: right - left, height: bottom - top };
+      // 跨页选区翻页后原生选区可能已经折叠：按原文末端在当前页的位置落点
+      if (!rect || (!rect.width && !rect.height)) {
+        const anchor = domPointFromLogic(logic.end) || domPointFromLogic(logic.start) || pageFirstDomPoint();
+        if (anchor) {
+          try {
+            const r = document.createRange();
+            r.setStart(anchor.node, anchor.offset);
+            r.collapse(true);
+            const cr = r.getClientRects && r.getClientRects();
+            if (cr && cr.length) rect = cr[cr.length - 1];
+            else {
+              const br = r.getBoundingClientRect();
+              if (br && (br.width || br.height)) rect = br;
+            }
+          } catch (e) {}
         }
       }
-      if (!rect || (!rect.width && !rect.height)) return null;
-
-      // 优先直接从选中节点所属的 DOM [data-bi] 获取精确 blockIndex
-      let idx = -1;
-      const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
-      const biHost = startEl && startEl.closest ? startEl.closest('[data-bi]') : null;
-      if (biHost && biHost.dataset.bi !== undefined) {
-        const parsedBi = parseInt(biHost.dataset.bi, 10);
-        if (!isNaN(parsedBi) && parsedBi >= 0) idx = parsedBi;
+      if (!rect || (!rect.width && !rect.height)) {
+        const vp = viewport.getBoundingClientRect();
+        const cx = vp.left + vp.width / 2;
+        const cy = vp.top + vp.height * 0.55;
+        rect = { left: cx, top: cy, right: cx, bottom: cy, width: 1, height: 1 };
       }
 
-      const book = state.currentBook;
-      const norm = s => String(s || '').replace(/\s+/g, '');
-      const firstLine = norm(quote.split('\n')[0] || quote);
-      if (idx < 0 && book && firstLine) {
-        idx = (book.rawBlocks || []).findIndex(b => b.type !== 'img' && norm(b.text).includes(firstLine));
-        if (idx < 0) {
-          const head = firstLine.slice(0, 12);
-          if (head) idx = (book.rawBlocks || []).findIndex(b => b.type !== 'img' && norm(b.text).includes(head));
-        }
-      }
-
-      return { quote, blockIndex: idx, rect };
+      return { quote, blockIndex: logic.start.bi, rect };
     }
 
     async function jumpToNote(note) {
@@ -4634,6 +4965,8 @@
     }
 
     async function openBook(book) {
+      // 换书时清掉上一本书的跨页逻辑选区
+      clearContinuation();
       if (book.fileBytes && ((book.parseVer || 0) < PARSE_VERSION || !Array.isArray(book.toc))) {
         try {
           const parsed = await parseEpubBuffer(book.fileBytes.slice(0), book.title);
@@ -4776,7 +5109,9 @@
 
     function blockHtml(item) {
       if (!item) return '';
-      const biAttr = typeof item._bi === 'number' ? ` data-bi="${item._bi}"` : '';
+      const biAttr = typeof item._bi === 'number'
+        ? ` data-bi="${item._bi}" data-s="${Number(item._start) || 0}"`
+        : '';
       const colorStyle = item.color ? `color:${esc(item.color)};` : '';
       const boldStyle = item.bold ? 'font-weight:600;' : '';
 
@@ -4995,7 +5330,9 @@
           text,
           spans,
           splitFrom: false,
-          forceNewPage: start === 0 ? !!b.forceNewPage : false
+          forceNewPage: start === 0 ? !!b.forceNewPage : false,
+          // 片段在原文块内的起始字符偏移：跨页划选靠它把 DOM 端点还原成原文区间
+          _start: (Number(b._start) || 0) + start
         };
       };
 
@@ -5328,16 +5665,32 @@
       }
     }
 
-    function turnPage(dir) {
+    function turnPage(dir, opts = {}) {
       if (!state.currentBook || state.readerConfig.viewMode === 'scroll') return;
       const step = state.readerConfig.viewMode === 'dual' ? 2 : 1;
       const total = state.currentBook.pages.length;
       const next = state.currentPageIndex + dir * step;
       if (next < 0) return showToast('已经是第一页');
       if (next >= total) return showToast('已经是最后一页');
+      // 翻页前把原生选区固化成原文区间（逻辑选区），下一页继续沿用
+      const resume = captureContinuationSnapshot();
       state.currentPageIndex = next;
       hideSelectionPopover();
       renderReaderPages();
+      if (resume) restoreContinuationAfterTurn(dir);
+      if (resume && !opts.auto) {
+        // 手动翻页（点击/滑动/滚轮/键盘）：翻页后把跨页选区结果直接摆出来，
+        // 用户可继续拖选，也可立即摘抄/笔记/复制。
+        setTimeout(() => {
+          if ($('reader-view').classList.contains('hidden')) return;
+          if (!contSel || !contSel.pending) return;
+          if (!$('selection-popover').classList.contains('hidden')) return;
+          const info = contSelectionInfo();
+          if (!info) return;
+          pendingSelection = info;
+          showSelectionPopover(info.rect);
+        }, 280);
+      }
     }
 
     function renderColorSwatches() {
@@ -5652,6 +6005,22 @@
         if (!$('note-editor-modal').classList.contains('hidden')) return;
         if (!$('toc-backdrop') || !$('toc-backdrop').classList.contains('hidden')) return;
         if (!$('settings-backdrop').classList.contains('hidden')) return;
+        const sel = window.getSelection();
+        const hasSelection = Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+        if (!hasSelection) {
+          // 浏览器已清空选区：只有刚翻页恢复的跨页选区仍在有效期内才继续；
+          // 其它情况只收起弹窗，不销毁逻辑选区——用户可能接着点翻页继续划选
+          if (contSel && contSel.pending && contSel.justRestoredAt && Date.now() - contSel.justRestoredAt < 1500) {
+            const info = contSelectionInfo();
+            if (info) {
+              pendingSelection = info;
+              showSelectionPopover(info.rect);
+              return;
+            }
+          }
+          hideSelectionPopover();
+          return;
+        }
         const info = captureSelection();
         if (!info) { hideSelectionPopover(); return; }
         pendingSelection = info;
@@ -5667,6 +6036,8 @@
       let selChangeTimer = null;
       document.addEventListener('selectionchange', () => {
         if ($('reader-view').classList.contains('hidden')) return;
+        // 每次选区变化都同步逻辑选区：翻页后追加/收缩都靠它合并回原文区间
+        syncContinuationFromSelection();
         clearTimeout(selChangeTimer);
         selChangeTimer = setTimeout(() => {
           const sel = window.getSelection();
@@ -5681,6 +6052,75 @@
         if (pop.contains(e.target)) return;
         hideSelectionPopover();
       });
+
+      // ===== 拖动到页面边缘自动翻页：让同一段划选自然延续到下一页 =====
+      // 只在「按住拖动 / 触摸拖动」且存在选区时生效。翻页后 contSel.pending 会一直保留，
+      // 不能把它当成「正在拖动」，否则光标仅靠近边缘（未按住）就会误翻页。
+      let edgeTurnLocked = false;
+      let lastEdgeTurnAt = 0;
+      const hasVisibleSelection = () => {
+        const sel = window.getSelection();
+        return Boolean(sel && !sel.isCollapsed && sel.toString().trim());
+      };
+      const maybeTurnAtEdge = (x, allowPending) => {
+        if (state.readerConfig.viewMode === 'scroll') return false;
+        if ($('reader-view').classList.contains('hidden')) return false;
+        if (readerPaneOpen()) return false;
+        if (!$('note-editor-modal').classList.contains('hidden')) return false;
+        const lightbox = $('image-lightbox');
+        if (lightbox && lightbox.classList.contains('is-open')) return false;
+        const alive = hasVisibleSelection() || (allowPending && contSel && contSel.pending);
+        if (!alive) { edgeTurnLocked = false; return false; }
+        const vp = $('reader-content-viewport');
+        if (!vp) return false;
+        const r = vp.getBoundingClientRect();
+        if (!r.width) return false;
+        const edgeX = Math.max(18, Math.min(34, r.width * 0.05));
+        const atRight = x >= r.right - edgeX;
+        const atLeft = x <= r.left + edgeX;
+        if (!atRight && !atLeft) { edgeTurnLocked = false; return false; }
+        const now = Date.now();
+        if (edgeTurnLocked || now - lastEdgeTurnAt < 500) return false;
+        edgeTurnLocked = true;
+        lastEdgeTurnAt = now;
+        turnPage(atRight ? 1 : -1, { auto: true });
+        return true;
+      };
+
+      // 翻页后继续拖选：DOM 被替换会让浏览器原生选区失效，这里按指针位置续接终点
+      document.addEventListener('pointermove', e => {
+        if ($('reader-view').classList.contains('hidden')) return;
+        const isMouseLike = e.pointerType === 'mouse' || !e.pointerType;
+        const dragging = isMouseLike ? (e.buttons & 1) === 1 : true;
+        if (!dragging) {
+          // 未按住拖动：边缘不翻页，同时解除翻页锁
+          edgeTurnLocked = false;
+          return;
+        }
+        if (contSel && contSel.pending && isMouseLike) {
+          const pos = caretLogicFromPoint(e.clientX, e.clientY);
+          if (pos) {
+            contSel = {
+              start: contSel.start,
+              end: cmpLogicPoint(pos, contSel.start) >= 0 ? pos : contSel.start,
+              pending: true,
+              lastActiveAt: Date.now(),
+              justRestoredAt: contSel.justRestoredAt
+            };
+            const b = domPointFromLogic(contSel.end);
+            if (b) {
+              const anchor = domPointFromLogic(contSel.start) || pageFirstDomPoint();
+              if (anchor) applyDomSelection(anchor, b);
+            }
+          }
+        }
+        maybeTurnAtEdge(e.clientX, isMouseLike);
+      }, { passive: true });
+      document.addEventListener('touchmove', e => {
+        if (!e.touches || !e.touches.length) return;
+        // 触摸拖动：只认可见选区，翻页后的 pending 不能单独触发边缘翻页
+        maybeTurnAtEdge(e.touches[0].clientX, false);
+      }, { passive: true });
 
       $('sel-note-btn').onclick = () => {
         if (!pendingSelection) return;
@@ -5704,6 +6144,7 @@
         };
         openNoteEditor(note);
         window.getSelection().removeAllRanges();
+        clearContinuation();
       };
 
       $('sel-quote-btn').onclick = async () => {
@@ -5729,6 +6170,7 @@
         state.notes.push(note);
         await putNoteDB(note);
         window.getSelection().removeAllRanges();
+        clearContinuation();
         renderReaderPages();
         if (state.currentNav === 'notes') renderNotesBookFilter();
         showToast('已添加摘抄');
@@ -5743,6 +6185,7 @@
           showToast('复制失败，请手动复制');
         }
         hideSelectionPopover();
+        clearContinuation();
       };
 
       $('note-editor-confirm').onclick = saveEditedNote;
@@ -6290,6 +6733,8 @@
         if (touchStartedOnImage) { touchStartedOnImage = false; return; }
         const held = Date.now() - touchStartTime;
         if (held > 350) return;
+        // 拖选到边缘已经自动翻过页：这次抬手不要再触发滑动/点击翻页
+        if (Date.now() - lastEdgeTurnAt < 700) return;
         if (window.getSelection().toString()) return;
         const dx = e.changedTouches[0].clientX - touchStartX;
         const dy = e.changedTouches[0].clientY - touchStartY;
