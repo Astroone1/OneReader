@@ -5129,7 +5129,8 @@
         return `<h2${biAttr} class="font-semibold" style="margin-top:0.75rem;margin-bottom:var(--reader-para-spacing);font-size:calc(var(--reader-font-size)*1.22);${colorStyle}">${renderInner(item)}</h2>`;
       }
       if (item.type === 'img') return item.dead ? '' : imgBlockHtml(item, biAttr);
-      return `<p${biAttr} style="margin-bottom:var(--reader-para-spacing);text-align:justify;${colorStyle}${boldStyle}">${renderInner(item)}</p>`;
+      const alignLast = item.justifyLast ? 'text-align-last:justify;' : '';
+      return `<p${biAttr} style="margin-bottom:var(--reader-para-spacing);text-align:justify;${alignLast}${colorStyle}${boldStyle}">${renderInner(item)}</p>`;
     }
 
     let imgFailHandlerBound = false;
@@ -5330,6 +5331,10 @@
           text,
           spans,
           splitFrom: false,
+          // 被截断的前半段：其末行在原段落里是一整行（两端对齐撑满），
+          // 单独渲染时却成了"段落末行"而按左对齐收缩，右侧留出近一个字的空位。
+          // 标记后渲染时强制末行也两端对齐，与原段落排版保持一致。
+          justifyLast: end < fullText.length,
           forceNewPage: start === 0 ? !!b.forceNewPage : false,
           // 片段在原文块内的起始字符偏移：跨页划选靠它把 DOM 端点还原成原文区间
           _start: (Number(b._start) || 0) + start
