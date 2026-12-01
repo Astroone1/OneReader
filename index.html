@@ -2560,16 +2560,42 @@
       });
     }
 
+    // 当前选区是否为反向（焦点在锚点之前，即用户在向上延伸）
+    function isSelectionBackward() {
+      const sel = window.getSelection();
+      if (!sel || !sel.anchorNode || !sel.focusNode) return false;
+      if (sel.anchorNode === sel.focusNode) return sel.focusOffset < sel.anchorOffset;
+      return Boolean(sel.anchorNode.compareDocumentPosition(sel.focusNode) & Node.DOCUMENT_POSITION_PRECEDING);
+    }
+
+    // 弹窗与选区之间留出约一行的距离，避免向下/向上换选时被遮挡或误滑到弹窗上
+    function popoverGapPx() {
+      const vp = $('reader-content-viewport');
+      if (!vp) return 28;
+      const cs = getComputedStyle(vp);
+      let lh = parseFloat(cs.lineHeight);
+      if (!Number.isFinite(lh)) lh = (parseFloat(cs.fontSize) || 16) * 1.8;
+      return Math.max(24, Math.min(56, Math.round(lh)));
+    }
+
     function showSelectionPopover(rect) {
       const pop = $('selection-popover');
       pop.classList.remove('hidden');
       const r = pop.getBoundingClientRect();
+      const gap = popoverGapPx();
       let left = rect.left + rect.width / 2 - r.width / 2;
-      let top = rect.bottom + 8;
       left = Math.max(8, Math.min(window.innerWidth - r.width - 8, left));
-      if (top + r.height > window.innerHeight - 8) {
-        const above = rect.top - r.height - 8;
-        top = above >= 8 ? above : Math.max(8, window.innerHeight - r.height - 8);
+      // 默认放在选区上方（用户通常向下延伸）；反向选择（向上延伸）时放下方
+      const aboveTop = rect.top - r.height - gap;
+      const belowTop = rect.bottom + gap;
+      const fitsAbove = aboveTop >= 8;
+      const fitsBelow = belowTop + r.height <= window.innerHeight - 8;
+      const preferBelow = isSelectionBackward();
+      let top;
+      if (preferBelow) {
+        top = fitsBelow ? belowTop : (fitsAbove ? aboveTop : Math.max(8, window.innerHeight - r.height - 8));
+      } else {
+        top = fitsAbove ? aboveTop : (fitsBelow ? belowTop : Math.max(8, window.innerHeight - r.height - 8));
       }
       pop.style.left = left + 'px';
       pop.style.top = top + 'px';
@@ -6032,7 +6058,17 @@
         showSelectionPopover(info.rect);
       };
 
+      // 鼠标按住拖选期间不弹出/不重定位弹窗，松开后再显示，避免弹窗跟着选区挡路
+      let pointerSelecting = false;
+      document.addEventListener('mousedown', e => {
+        const pop = $('selection-popover');
+        if (pop.contains(e.target)) return;
+        if (e.button === 0) pointerSelecting = true;
+      }, true);
+      window.addEventListener('blur', () => { pointerSelecting = false; });
+
       document.addEventListener('mouseup', e => {
+        pointerSelecting = false;
         const pop = $('selection-popover');
         if (!pop.classList.contains('hidden') && pop.contains(e.target)) return;
         setTimeout(handleSelectionEnd, 10);
@@ -6045,6 +6081,7 @@
         syncContinuationFromSelection();
         clearTimeout(selChangeTimer);
         selChangeTimer = setTimeout(() => {
+          if (pointerSelecting) return;
           const sel = window.getSelection();
           if (!sel || sel.isCollapsed || !sel.toString()) return;
           handleSelectionEnd();
