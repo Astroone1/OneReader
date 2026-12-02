@@ -627,7 +627,7 @@
       <div class="bg-white rounded-2xl w-full max-w-[560px] shadow-2xl p-6 flex flex-col" style="font-family: var(--reader-font-family);">
         <div class="flex gap-3">
           <div id="note-editor-swatch" class="w-[3px] rounded shrink-0" style="background:#86c99a;"></div>
-          <p id="note-editor-quote" class="text-[15px] leading-relaxed text-[#3a3a3a] whitespace-pre-wrap max-h-[38vh] overflow-y-auto"></p>
+          <p id="note-editor-quote" class="select-text text-[15px] leading-relaxed text-[#3a3a3a] whitespace-pre-wrap max-h-[38vh] overflow-y-auto"></p>
         </div>
         <textarea id="note-editor-content" placeholder="写点想法…（可留空）" class="mt-5 w-full h-[130px] resize-none rounded-xl bg-[#f2f8f5] border border-transparent focus:border-[#cfe5d9] focus:outline-none px-4 py-3 text-[15px] leading-relaxed text-[#2f2f2f]"></textarea>
         <div id="note-editor-colors" class="mt-4 flex items-center gap-2.5"></div>
@@ -2139,10 +2139,10 @@
         card.innerHTML = `
           <div class="text-[13.5px] text-neutral-500 shrink-0 note-card-text">${fmtNoteTime(n.createdAt)}</div>
           <div class="shrink-0 mt-4" style="height:96px;">
-            ${n.content ? `<p class="note-card-text text-[15.5px] leading-relaxed text-[#2f2f2f] overflow-hidden whitespace-pre-wrap" style="display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;">${esc(n.content)}</p>` : ''}
+            ${n.content ? `<p class="note-card-text select-text text-[15.5px] leading-relaxed text-[#2f2f2f] overflow-hidden whitespace-pre-wrap" style="display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;">${esc(n.content)}</p>` : ''}
           </div>
           <div class="flex-1 min-h-0">
-            <p class="note-card-text text-[15.5px] leading-relaxed text-[#3a3a3a] overflow-hidden whitespace-pre-wrap" style="display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;">${esc(n.quote)}</p>
+            <p class="note-card-text select-text text-[15.5px] leading-relaxed text-[#3a3a3a] overflow-hidden whitespace-pre-wrap" style="display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;">${esc(n.quote)}</p>
           </div>
           <div class="shrink-0 mt-2">
             <div class="text-[12px] text-neutral-400 truncate text-right">来自《${esc(n.bookTitle || '')}》${esc(n.chapter || '')}</div>
@@ -2492,6 +2492,17 @@
           return;
         }
       }
+      // 选区被收起（比如在新位置按下鼠标，还没拖出新选区）：
+      // 如果新插入点落在旧跨页选区范围之外，说明用户要开始全新的划选，
+      // 必须在这里清空陈旧的 contSel.pending——否则后续 pointermove 续选逻辑
+      // 会继续用旧锚点钉住新选区，出现“从新位置往下选却被钉成整体往上选”的错位。
+      if (sel && sel.isCollapsed && contSel && contSel.pending) {
+        const caret = pointOfSelectionEndpoint(sel.anchorNode, sel.anchorOffset);
+        const withinOld = Boolean(caret && contSel.start && contSel.end &&
+          cmpLogicPoint(caret, contSel.start) >= 0 && cmpLogicPoint(caret, contSel.end) <= 0);
+        if (!withinOld) clearContinuation();
+        return;
+      }
       const logic = logicFromSelection();
       if (!logic) return;
       const now = Date.now();
@@ -2837,6 +2848,17 @@
     async function jumpToNote(note) {
       const book = state.books.find(b => b.fileName === note.bookFile);
       if (!book) return;
+
+      // openBook() 内部用 requestAnimationFrame 异步恢复「上次阅读位置」（book.lastBlockIndex），
+      // 且不会等待这个恢复完成就返回。阅读器隐藏时（比如从笔记列表点进来，这是最常见的入口），
+      // jumpToNote 自己后面做的跳转和 openBook 内部这个滞后的自动恢复会产生竞态：谁后触发，
+      // 就把谁的跳转结果覆盖掉——表现就是「总是跳到最近一次阅读/划选的位置」，而不是这条笔记
+      // 对应的位置。这里提前把 lastBlockIndex 设成本条笔记的目标块，让两边最终指向同一处，
+      // 这样无论谁后触发都不会再跳错。
+      if (typeof note.blockIndex === 'number' && note.blockIndex >= 0) {
+        book.lastBlockIndex = note.blockIndex;
+      }
+
       if ($('reader-view').classList.contains('hidden') || state.currentBook !== book) {
         await openBook(book);
       }
@@ -2849,16 +2871,14 @@
       const firstPara = String(note.quote || '').split('\n').map(s => s.trim()).find(Boolean) || '';
       const target = norm(firstPara);
 
-      let blockIdx = (typeof note.blockIndex === 'number' && note.blockIndex >= 0 && note.blockIndex < blocks.length)
+      // 已保存的 blockIndex 是划选时直接记录的原文坐标，本身就是精确位置；
+      // 这里只做合法性检查（范围内、不是图片块），不再用首段文字做二次校验——
+      // 文字校验失败不代表 blockIndex 错了，反而会把精确定位降级成全文搜索，
+      // 一旦摘录文字在书中多处出现就会跳到错误位置。
+      let blockIdx = (typeof note.blockIndex === 'number' && note.blockIndex >= 0 && note.blockIndex < blocks.length &&
+        blocks[note.blockIndex] && blocks[note.blockIndex].type !== 'img')
         ? note.blockIndex
         : -1;
-
-      if (blockIdx >= 0 && target) {
-        const candidate = blocks[blockIdx];
-        if (!candidate || candidate.type === 'img' || !norm(candidate.text).includes(target.slice(0, 8))) {
-          blockIdx = -1;
-        }
-      }
 
       if (blockIdx < 0 && target) {
         blockIdx = blocks.findIndex(b => b.type !== 'img' && norm(b.text).includes(target));
