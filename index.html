@@ -4899,6 +4899,19 @@
         if (shown < target - 0.05) timer = setTimeout(ease, 90);
       };
 
+      // 本次打开（未刷新页面）期间累积已收到的字节：只要服务端认 Range，重试时就从这里续传，
+      // 不必整文件重下。chunks/received/totalBytes 是这一次下载调用全程共享的状态。
+      let chunks = [];
+      let received = 0;
+      let totalBytes = knownTotal || 0;
+
+      const concatChunks = (list, size) => {
+        const out = new Uint8Array(size);
+        let at = 0;
+        for (const c of list) { out.set(c, at); at += c.byteLength; }
+        return out.buffer;
+      };
+
       const attemptOnce = async () => {
         const ctrl = new AbortController();
         let idleTimer = setTimeout(() => ctrl.abort(), 20000); // 首字节等待上限
@@ -4906,53 +4919,75 @@
           clearTimeout(idleTimer);
           idleTimer = setTimeout(() => ctrl.abort(), 45000); // 下载中 45 秒无数据才中止
         };
+        const resumeFrom = received; // 本次尝试开始时手上已经有多少字节
         try {
+          const headers = ghHeaders({ 'Accept': 'application/vnd.github.raw+json' });
+          if (resumeFrom > 0) headers['Range'] = `bytes=${resumeFrom}-`;
           const res = await fetch(url, {
-            headers: ghHeaders({ 'Accept': 'application/vnd.github.raw+json' }),
-            signal: ctrl.signal, cache: 'no-store'
+            headers, signal: ctrl.signal, cache: 'no-store'
           });
-          if (!res.ok) {
+
+          if (resumeFrom > 0 && res.status !== 206) {
+            // 服务端没认 Range（没返回 206），只能整文件重来：丢弃之前攒的字节，
+            // 把这次响应当成全新的完整内容。
+            chunks = [];
+            received = 0;
+          }
+
+          if (!res.ok && res.status !== 206) {
             const err = new Error(`HTTP ${res.status}`);
             err.httpStatus = res.status;
             throw err;
           }
-          const headerTotal = Number(res.headers.get('content-length') || 0);
-          const total = knownTotal || headerTotal;
-          if (total > 0) {
+
+          if (res.status === 206) {
+            const range = res.headers.get('content-range') || '';
+            const m = /\/(\d+)\s*$/.exec(range);
+            if (m) totalBytes = Number(m[1]) || totalBytes;
+          } else {
+            const headerTotal = Number(res.headers.get('content-length') || 0);
+            if (!totalBytes) totalBytes = headerTotal;
+          }
+
+          if (totalBytes > 0) {
             const current = downloadProgress.get(id);
             if (current && current.indeterminate) {
               downloadProgress.set(id, { ...current, indeterminate: false });
               refreshBookCard(id);
             }
           }
+
           if (!res.body || !res.body.getReader) {
-            // 没有可读流就无法逐块报告进度；关闭短空闲超时，改用较长的总等待上限。
+            // 没有可读流就无法逐块报告进度，也无法续传；关闭短空闲超时，改用较长的总等待上限。
             clearTimeout(idleTimer);
             idleTimer = setTimeout(() => ctrl.abort(), 45 * 60 * 1000);
             const buf = await res.arrayBuffer();
-            book.cloudSize = buf.byteLength;
-            return buf;
+            if (res.status === 206) {
+              chunks.push(new Uint8Array(buf));
+              received += buf.byteLength;
+            } else {
+              chunks = [new Uint8Array(buf)];
+              received = buf.byteLength;
+            }
+            book.cloudSize = received;
+            return concatChunks(chunks, received);
           }
+
           const reader = res.body.getReader();
-          const chunks = [];
-          let received = 0;
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
             bump();
             chunks.push(value);
             received += value.byteLength;
-            if (total > 0) {
+            if (totalBytes > 0) {
               // 最高显示 99%，100% 只在完整响应结束后出现。
-              target = Math.min(99, (received / total) * 99);
+              target = Math.min(99, (received / totalBytes) * 99);
               if (!timer) ease();
             }
           }
-          const out = new Uint8Array(received);
-          let at = 0;
-          for (const c of chunks) { out.set(c, at); at += c.byteLength; }
           book.cloudSize = received;
-          return out.buffer;
+          return concatChunks(chunks, received);
         } finally {
           clearTimeout(idleTimer);
         }
@@ -4961,7 +4996,7 @@
       try {
         let buf = null;
         let lastErr = null;
-        const retryableStatus = [408, 425, 429, 500, 502, 503, 504];
+        const retryableStatus = [408, 416, 425, 429, 500, 502, 503, 504];
         const maxAttempts = 3;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           try {
@@ -4972,18 +5007,26 @@
             lastErr = e;
             if (e && e.httpStatus && !retryableStatus.includes(e.httpStatus)) throw e;
             if (attempt >= maxAttempts - 1) break;
-            // 失败的那一段字节会被丢弃，重试是从头完整下载，所以进度必须归零，不能沿用上次的百分比。
             stopEase();
-            target = 0;
-            shown = 0;
-            const retryState = downloadProgress.get(id);
-            if (retryState && retryState.indeterminate) {
-              const fill = document.querySelector(`${bookCardSel(id)} .download-bar-fill`);
-              if (fill) { fill.classList.add('download-bar-indeterminate'); fill.style.width = '28%'; }
-              updateBookProgressLabel(id, '下载中…（重试）');
+            // 已收到的字节（chunks/received）保留在内存里，不清零：只要页面没刷新、
+            // 服务端认 Range，下一次尝试会从这里续传，而不是整文件重下。
+            if (received > 0 && totalBytes > 0) {
+              target = Math.min(99, (received / totalBytes) * 99);
+              shown = target;
+              paintDownloadBar(id, shown);
+              updateBookProgressLabel(id, `下载 ${clampPct(target)}%（续传重试中…）`);
+            } else if (received > 0) {
+              updateBookProgressLabel(id, '下载中…（续传重试）');
             } else {
-              paintDownloadBar(id, 0);
-              updateBookProgressLabel(id, '下载 0%（重试）');
+              const retryState = downloadProgress.get(id);
+              if (retryState && retryState.indeterminate) {
+                const fill = document.querySelector(`${bookCardSel(id)} .download-bar-fill`);
+                if (fill) { fill.classList.add('download-bar-indeterminate'); fill.style.width = '28%'; }
+                updateBookProgressLabel(id, '下载中…（重试）');
+              } else {
+                paintDownloadBar(id, 0);
+                updateBookProgressLabel(id, '下载 0%（重试）');
+              }
             }
             await delay(Math.min(10000, 1200 * (2 ** attempt)));
           }
