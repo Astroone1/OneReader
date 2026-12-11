@@ -706,9 +706,9 @@
     const DB_NAME = 'OneReaderDB_v4';
     const FONT_DB_NAME = 'OneReaderFonts_v1';
     const NOTES_STORE = 'notes';
-    // v6：正文改用 XML(XHTML) 优先解析，修复 <title/> 自闭合标签吞掉整篇内容
-    // 导致解析出 0 个块的问题。提升后，已导入的旧书打开时会自动重新解析。
-    const PARSE_VERSION = 6;
+    // v7：块内同时含行内文字与嵌套块级元素时（如 <li><span>文字</span><p>子块</p></li>），
+    // 之前直接跳过本块自身文字，导致整段丢失。现在先把本块行内文字单独成段，再处理子块。
+    const PARSE_VERSION = 7;
 
     // 极轻量进度表（避免每次翻页或改设置都把整本几十 MB 的书重写进 IndexedDB）
     function saveQuickProgress(book) {
@@ -4101,12 +4101,12 @@
         return { color, bold };
       };
 
-      const extractStyledBlockInfo = node => {
+      const extractStyledBlockInfo = (node, skipBlocks = false) => {
         const selfStyle = resolveNodeStyle(node);
         let blockColor = selfStyle.color;
         let blockBold = selfStyle.bold;
 
-        if (!blockColor && node.children && node.children.length === 1) {
+        if (!blockColor && !skipBlocks && node.children && node.children.length === 1) {
           const onlyChild = node.children[0];
           if ((onlyChild.textContent || '').trim() === (node.textContent || '').trim()) {
             const cs = resolveNodeStyle(onlyChild);
@@ -4127,6 +4127,8 @@
             } else if (child.nodeType === Node.ELEMENT_NODE) {
               const tag = child.tagName.toLowerCase();
               if (tag === 'img' || tag === 'image' || tag === 'svg') continue;
+              // 只取本节点自己的行内内容时，跳过嵌套块级元素，避免与子块重复
+              if (skipBlocks && BLOCK_TAGS.has(tag)) continue;
               const st = resolveNodeStyle(child);
               const nextColor = st.color || inheritedColor;
               const nextBold = st.bold || inheritedBold;
@@ -4235,6 +4237,47 @@
           return false;
         };
 
+        // 只收集本块自身（含行内子元素）的文字，跳过嵌套块级元素，避免与子块重复
+        const collectOwnText = node => {
+          let out = '';
+          for (const child of node.childNodes) {
+            if (child.nodeType === Node.TEXT_NODE) {
+              out += child.nodeValue || '';
+            } else if (child.nodeType === Node.ELEMENT_NODE) {
+              const cTag = child.tagName.toLowerCase();
+              if (BLOCK_TAGS.has(cTag)) continue;
+              if (cTag === 'img' || cTag === 'image' || cTag === 'svg') continue;
+              out += collectOwnText(child);
+            }
+          }
+          return out;
+        };
+
+        const emitTextBlock = (node, tag, rawT, skipBlocks) => {
+          if (!rawT || !isUsableText(rawT)) return false;
+          const t = cleanText(rawT);
+          if (!t) return false;
+
+          const isHeadingTag = /^h[1-4]$/.test(tag);
+          const hitsHashToc = pendingIds.some(pid => tocTargetFileHashSet.has(`${normF}#${pid}`));
+          const hitsFirstToc = !firstTextInFileHandled && tocTargetFileFirstSet.has(normF) && (isHeadingTag || t.length <= 60);
+          const hitsTitleToc = !firstTextInFileHandled && tocNormTitleSet.has(normTitle(t));
+          const isHeading = isHeadingTag || hitsHashToc || hitsFirstToc || hitsTitleToc;
+
+          const styleInfo = extractStyledBlockInfo(node, skipBlocks);
+
+          firstTextInFileHandled = true;
+          const newPage = markChapterStart() || hitsHashToc;
+          const bi = rawBlocks.length;
+          const blkObj = { _bi: bi, type: isHeading ? 'heading' : 'p', text: t, forceNewPage: newPage };
+          if (styleInfo.color) blkObj.color = styleInfo.color;
+          if (styleInfo.bold) blkObj.bold = true;
+          if (styleInfo.spans) blkObj.spans = styleInfo.spans;
+          rawBlocks.push(blkObj);
+          bindBlockAnchors(bi);
+          return true;
+        };
+
         const walkDom = node => {
           if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
           const tag = node.tagName.toLowerCase();
@@ -4261,30 +4304,15 @@
               node.querySelectorAll('img, image').forEach(im => walkDom(im));
 
               const rawT = (node.textContent || '').replace(/\s+/g, ' ').trim();
-              if (rawT && isUsableText(rawT)) {
-                const t = cleanText(rawT);
-                if (t) {
-                  const isHeadingTag = /^h[1-4]$/.test(tag);
-                  const hitsHashToc = pendingIds.some(pid => tocTargetFileHashSet.has(`${normF}#${pid}`));
-                  const hitsFirstToc = !firstTextInFileHandled && tocTargetFileFirstSet.has(normF) && (isHeadingTag || t.length <= 60);
-                  const hitsTitleToc = !firstTextInFileHandled && tocNormTitleSet.has(normTitle(t));
-                  const isHeading = isHeadingTag || hitsHashToc || hitsFirstToc || hitsTitleToc;
-
-                  const styleInfo = extractStyledBlockInfo(node);
-
-                  firstTextInFileHandled = true;
-                  const newPage = markChapterStart() || hitsHashToc;
-                  const bi = rawBlocks.length;
-                  const blkObj = { _bi: bi, type: isHeading ? 'heading' : 'p', text: t, forceNewPage: newPage };
-                  if (styleInfo.color) blkObj.color = styleInfo.color;
-                  if (styleInfo.bold) blkObj.bold = true;
-                  if (styleInfo.spans) blkObj.spans = styleInfo.spans;
-                  rawBlocks.push(blkObj);
-                  bindBlockAnchors(bi);
-                }
-              }
+              emitTextBlock(node, tag, rawT, false);
               return;
             }
+
+            // 块内还嵌套了块级元素：先把本块自己的行内文字单独成段，
+            // 再递归处理子块。原先这里直接跳过，导致 <li><span>文字</span><p>…</p></li>
+            // 这类结构里 <span> 的整段文字丢失。
+            const ownT = collectOwnText(node).replace(/\s+/g, ' ').trim();
+            if (ownT) emitTextBlock(node, tag, ownT, true);
           }
 
           for (const child of node.children) {
