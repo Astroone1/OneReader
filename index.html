@@ -2617,7 +2617,7 @@
         const cy = vp.top + vp.height * 0.55;
         rect = { left: cx, top: cy, right: cx, bottom: cy, width: 1, height: 1 };
       }
-      return { quote, blockIndex: contSel.start.bi, rect };
+      return { quote, blockIndex: contSel.start.bi, blockOffset: contSel.start.off, rect };
     }
 
     function buildColorDots(container, activeKey, onPick) {
@@ -2906,7 +2906,29 @@
         rect = { left: cx, top: cy, right: cx, bottom: cy, width: 1, height: 1 };
       }
 
-      return { quote, blockIndex: logic.start.bi, rect };
+      // blockOffset：选区起点在原文块内的字符偏移。长段落被拆到两页时两片共用同一个 _bi，
+      // 只记块号会让「在书中展示」落到前一页，所以必须连偏移一起存。
+      return { quote, blockIndex: logic.start.bi, blockOffset: logic.start.off, rect };
+    }
+
+    // 在 text 里找 needle 的起始位置（忽略空白差异），返回原文坐标；找不到返回 -1。
+    // 用于给没有记录 blockOffset 的旧笔记反推块内偏移。
+    function findOffsetIgnoringSpace(text, needle) {
+      const src = String(text || '');
+      const want = String(needle || '').replace(/\s+/g, '');
+      if (!src || !want) return -1;
+      const direct = src.indexOf(String(needle || ''));
+      if (direct >= 0) return direct;
+      // 建立「去空白字符 → 原文索引」映射
+      const map = [];
+      let compact = '';
+      for (let i = 0; i < src.length; i++) {
+        if (/\s/.test(src[i])) continue;
+        map.push(i);
+        compact += src[i];
+      }
+      const at = compact.indexOf(want);
+      return at >= 0 ? map[at] : -1;
     }
 
     async function jumpToNote(note) {
@@ -2923,8 +2945,13 @@
         book.lastBlockIndex = note.blockIndex;
       }
 
-      if ($('reader-view').classList.contains('hidden') || state.currentBook !== book) {
+      const needOpen = $('reader-view').classList.contains('hidden') || state.currentBook !== book;
+      if (needOpen) {
         await openBook(book);
+        // openBook 里那个滞后 rAF 只按块号定位，会把结果改回偏移前的那一页。
+        // 递增代号让它自行放弃，本次跳转成为唯一生效的一次。
+        readerOpenGeneration++;
+        cancelBackgroundPaginationSchedule();
       }
 
       const bk = state.currentBook;
@@ -2961,6 +2988,19 @@
         }
       }
 
+      // 块内偏移：长段落被拆到两页时两片共用同一个 _bi，只按块号定位会落到前一页。
+      // 新笔记直接存了 blockOffset；旧笔记没有，用摘抄首段在原文块里的位置反推。
+      let blockOffset = (typeof note.blockOffset === 'number' && note.blockOffset >= 0)
+        ? note.blockOffset
+        : -1;
+      if (blockOffset < 0 && blockIdx >= 0 && firstPara) {
+        const blk = blocks[blockIdx];
+        if (blk && blk.type !== 'img') blockOffset = findOffsetIgnoringSpace(blk.text, firstPara);
+      }
+      if (blockOffset < 0 || !blocks[blockIdx] || blockOffset > String(blocks[blockIdx].text || '').length) {
+        blockOffset = -1;
+      }
+
       $('reader-view').classList.remove('hidden');
       $('library-view').classList.add('hidden');
       applyThemeColors();
@@ -2969,7 +3009,7 @@
       if (!completed) return;
 
       if (blockIdx >= 0) {
-        await jumpToBookLocation({ blockIndex: blockIdx });
+        await jumpToBookLocation({ blockIndex: blockIdx, blockOffset });
       } else {
         await renderReaderPages();
         showToast('未能精确定位，已打开当前位置');
@@ -4645,16 +4685,39 @@
     }
 
     const pageIndexCache = new WeakMap();
-    function findPageOfBlock(book, blockIndex) {
+
+    // 块号 → 页码。offset 给出块内字符偏移时（划线/书签/搜索记录了精确位置），
+    // 会挑包含该偏移的那个分页片段所在页；否则退回块首次出现的那一页。
+    // 长段落被拆到两页时两片共用同一个 _bi，只按块号找会落到前一页，
+    // 这就是「在书中展示」偏移 1 页的原因。
+    function findPageOfBlock(book, blockIndex, offset) {
       if (!book) return 0;
       const pages = book.pages || [];
       if (!pages.length) return 0;
       const targetBi = Number(blockIndex);
       if (isNaN(targetBi) || targetBi < 0) return 0;
+      const wantOff = (typeof offset === 'number' && isFinite(offset) && offset >= 0) ? offset : -1;
 
       const cached = pageIndexCache.get(book);
-      if (cached && cached.pages === pages && cached.byBlock.has(targetBi)) {
+      if (cached && cached.pages === pages && wantOff < 0 && cached.byBlock.has(targetBi)) {
         return cached.byBlock.get(targetBi);
+      }
+
+      if (wantOff >= 0) {
+        for (let i = 0; i < pages.length; i++) {
+          const pg = pages[i];
+          if (!pg) continue;
+          for (const x of pg) {
+            if (!x || x._bi !== targetBi) continue;
+            const base = Number(x._start) || 0;
+            const len = String(x.text || '').length;
+            // 片段覆盖 [base, base+len)。偏移恰等于某片段终点时归下一片段。
+            // 越界偏移不命中任何片段，落到下面的块号兜底。
+            if (wantOff >= base && wantOff < base + len) {
+              return i;
+            }
+          }
+        }
       }
 
       for (let i = 0; i < pages.length; i++) {
@@ -4790,7 +4853,7 @@
           const completed = await repaginate();
           if (!completed) return;
         }
-        const pageIdx = findPageOfBlock(book, blockIdx);
+        const pageIdx = findPageOfBlock(book, blockIdx, target.blockOffset);
         state.currentPageIndex = alignPageForMode(pageIdx);
         await renderReaderPages();
       }
@@ -6696,6 +6759,7 @@
           content: '',
           color: pendingSelection.color || lastNoteColor(),
           blockIndex: pendingSelection.blockIndex,
+          blockOffset: pendingSelection.blockOffset,
           createdAt: now,
           updatedAt: now,
           contentUpdatedAt: now,
@@ -6721,6 +6785,7 @@
           content: '',
           color: pendingSelection.color || lastNoteColor(),
           blockIndex: pendingSelection.blockIndex,
+          blockOffset: pendingSelection.blockOffset,
           createdAt: now,
           updatedAt: now,
           contentUpdatedAt: now,
