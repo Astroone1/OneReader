@@ -708,7 +708,9 @@
     const NOTES_STORE = 'notes';
     // v7：块内同时含行内文字与嵌套块级元素时（如 <li><span>文字</span><p>子块</p></li>），
     // 之前直接跳过本块自身文字，导致整段丢失。现在先把本块行内文字单独成段，再处理子块。
-    const PARSE_VERSION = 7;
+    // v8：按 OPF 声明识别封面图片并标记 isCover，封面独占一页、按整页高度显示，
+    // 不再套用正文插图的 45vh 限高（500px 左右的小封面在大屏上会显得很小）。
+    const PARSE_VERSION = 8;
 
     // 极轻量进度表（避免每次翻页或改设置都把整本几十 MB 的书重写进 IndexedDB）
     function saveQuickProgress(book) {
@@ -3015,6 +3017,11 @@
       let streamStr = '';
 
       blockEls.forEach(el => {
+        // 记录每个字符所属的原文块号。划线必须画回划选时的那个块，
+        // 否则同一页里出现相同文字时，indexOf 会画到第一处而不是划选的那一处。
+        const biAttr = el.getAttribute('data-bi');
+        const bi = biAttr === null ? -1 : parseInt(biAttr, 10);
+        const blockIndex = Number.isNaN(bi) ? -1 : bi;
         const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
         let tn;
         while ((tn = walker.nextNode())) {
@@ -3023,7 +3030,7 @@
             const ch = s[i];
             if (/\s/.test(ch)) continue;
             streamStr += ch;
-            charMap.push({ node: tn, offset: i });
+            charMap.push({ node: tn, offset: i, bi: blockIndex });
           }
         }
       });
@@ -3052,44 +3059,76 @@
         if (curNode) sliceOps.push({ node: curNode, start: segStart, end: segEnd, note });
       };
 
+      // 在整页文字流里找 needle 的全部位置。
+      // wantBi 有效时只认起点落在该原文块里的那一处——同一页出现相同字句时，
+      // 单纯 indexOf 会画到第一处而不是划选的那一处。
+      // 若 wantBi 那个块里根本没有 needle（书重新解析后块号已偏移），退回第一处未占用的匹配。
+      const findAll = needle => {
+        const cands = [];
+        let from = 0;
+        for (;;) {
+          const p = streamStr.indexOf(needle, from);
+          if (p < 0) break;
+          cands.push(p);
+          from = p + 1;
+        }
+        return cands;
+      };
+      const isFree = (p, len) => {
+        const e = p + len;
+        return !taken.some(([s, en]) => p < en && s < e);
+      };
+
+      // 跨页摘抄：这一页只包含 quote 的开头或结尾片段时，按重叠部分上色。
+      const addOverlapFallback = (needle, note) => {
+        if (needle.length < 6) return;
+        const maxOverlap = Math.min(needle.length - 1, streamStr.length);
+        for (let len = maxOverlap; len >= 4; len--) {
+          if (streamStr.endsWith(needle.slice(0, len))) {
+            const s = streamStr.length - len;
+            if (isFree(s, len)) addMatchRange(s, streamStr.length, note);
+            break;
+          }
+        }
+        for (let len = maxOverlap; len >= 4; len--) {
+          if (streamStr.startsWith(needle.slice(needle.length - len))) {
+            if (isFree(0, len)) addMatchRange(0, len, note);
+            break;
+          }
+        }
+      };
+
       list.slice()
         .sort((a, b) => (b.quote || '').length - (a.quote || '').length)
         .forEach(note => {
           const cleanNeedle = String(note.quote || '').replace(/\s+/g, '');
           if (!cleanNeedle) return;
 
-          let pos = streamStr.indexOf(cleanNeedle);
-          if (pos >= 0) {
-            const end = pos + cleanNeedle.length;
-            if (!taken.some(([s, e]) => pos < e && s < end)) {
-              addMatchRange(pos, end, note);
-              return;
-            }
+          const cands = findAll(cleanNeedle);
+          if (!cands.length) {
+            // 本页没有完整 quote：跨页摘抄按重叠片段上色
+            addOverlapFallback(cleanNeedle, note);
+            return;
           }
 
-          if (cleanNeedle.length >= 6) {
-            const maxOverlap = Math.min(cleanNeedle.length - 1, streamStr.length);
-            for (let len = maxOverlap; len >= 4; len--) {
-              if (streamStr.endsWith(cleanNeedle.slice(0, len))) {
-                const s = streamStr.length - len;
-                const e = streamStr.length;
-                if (!taken.some(([ts, te]) => s < te && ts < e)) {
-                  addMatchRange(s, e, note);
-                }
-                break;
-              }
+          const free = cands.filter(p => isFree(p, cleanNeedle.length));
+          if (!free.length) return;
+
+          const wantBi = (typeof note.blockIndex === 'number' && note.blockIndex >= 0)
+            ? note.blockIndex
+            : -1;
+          let pos = free[0];
+          if (wantBi >= 0) {
+            const inBlock = free.find(p => charMap[p] && charMap[p].bi === wantBi);
+            if (inBlock !== undefined) {
+              pos = inBlock;
+            } else if (cands.some(p => charMap[p] && charMap[p].bi === wantBi)) {
+              // 本块里的那一处已被更长的摘抄占用，不再另画
+              return;
             }
-            for (let len = maxOverlap; len >= 4; len--) {
-              if (streamStr.startsWith(cleanNeedle.slice(cleanNeedle.length - len))) {
-                const s = 0;
-                const e = len;
-                if (!taken.some(([ts, te]) => s < te && ts < e)) {
-                  addMatchRange(s, e, note);
-                }
-                break;
-              }
-            }
+            // 本块不含 needle：块号已失效，退回第一处可用匹配
           }
+          addMatchRange(pos, pos + cleanNeedle.length, note);
         });
 
       if (!sliceOps.length) return;
@@ -3862,9 +3901,9 @@
       };
 
       const parseSpineAndOfficialToc = async opfPath => {
-        if (!opfPath || !zip.file(opfPath)) return { spinePaths: [], tocEntries: [], guideTocFiles: new Set() };
+        if (!opfPath || !zip.file(opfPath)) return { spinePaths: [], tocEntries: [], guideTocFiles: new Set(), coverImagePaths: [] };
         let xml = '';
-        try { xml = await zip.file(opfPath).async('string'); } catch (e) { return { spinePaths: [], tocEntries: [], guideTocFiles: new Set() }; }
+        try { xml = await zip.file(opfPath).async('string'); } catch (e) { return { spinePaths: [], tocEntries: [], guideTocFiles: new Set(), coverImagePaths: [] }; }
         const doc = parser.parseFromString(xml, 'application/xml');
         const baseDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
         const idToPath = {};
@@ -3904,6 +3943,36 @@
           if (p && /\.(xhtml|html|htm)$/i.test(p)) spinePaths.push(p);
         });
 
+        // 封面图片：按 EPUB 声明顺序取第一个命中的来源。
+        // 1) <meta name="cover" content="itemId">（EPUB 2 / calibre 常用）
+        // 2) manifest 里带 properties="cover-image"（EPUB 3）
+        // 3) guide 里 type="cover" 指向的文档，取其引用的第一张图片
+        // 4) 文件名含 cover 的图片
+        const coverImagePaths = [];
+        const pushCoverPath = href => {
+          if (!href) return;
+          const full = resolveRelativePath(opfPath, href) || (baseDir + href);
+          const n = normalizeResPath(full);
+          if (n && !coverImagePaths.includes(n)) coverImagePaths.push(n);
+        };
+        const metaCover = doc.querySelector('metadata meta[name="cover"]');
+        if (metaCover) {
+          const cid = metaCover.getAttribute('content') || '';
+          if (cid && idToPath[cid]) pushCoverPath(idToPath[cid]);
+        }
+        doc.querySelectorAll('manifest > item').forEach(it => {
+          const props = (it.getAttribute('properties') || '').toLowerCase();
+          if (props.split(/\s+/).includes('cover-image')) pushCoverPath(it.getAttribute('href'));
+        });
+        const guideCoverFiles = [];
+        doc.querySelectorAll('guide > reference').forEach(ref => {
+          if ((ref.getAttribute('type') || '').toLowerCase() !== 'cover') return;
+          const href = ref.getAttribute('href') || '';
+          if (!href) return;
+          const { filePath } = splitHrefAndHash(opfPath, href);
+          if (filePath && !guideCoverFiles.includes(filePath)) guideCoverFiles.push(filePath);
+        });
+
         Object.keys(zip.files).forEach(k => {
           if (/\.ncx$/i.test(k) && !ncxFiles.includes(k)) ncxFiles.push(k);
           if (/nav\.x?html?$/i.test(k) && !navFiles.includes(k)) navFiles.push(k);
@@ -3932,11 +4001,36 @@
           }
         }
 
-        return { spinePaths, tocEntries, guideTocFiles };
+        // guide 里的 cover 文档通常只是包一张图（如 calibre 生成的 titlepage），
+        // 读出它引用的第一张图片路径，作为封面的补充来源。
+        for (const cf of guideCoverFiles) {
+          const zEntry = zip.file(cf) || zip.file(Object.keys(zip.files).find(k => normalizeResPath(k) === normalizeResPath(cf)) || '');
+          if (!zEntry) continue;
+          try {
+            const raw = await zEntry.async('string');
+            const cdoc = parser.parseFromString(raw, 'text/html');
+            const first = cdoc.querySelector('img[src], image');
+            if (!first) continue;
+            const href = first.getAttribute('src') || first.getAttribute('xlink:href') || first.getAttribute('href') || '';
+            if (href) pushCoverPath(resolveRelativePath(cf, href));
+          } catch (e) {}
+        }
+
+        return { spinePaths, tocEntries, guideTocFiles, coverImagePaths };
       };
 
       const opfPath = await findOpfPath();
-      const { spinePaths, tocEntries, guideTocFiles } = await parseSpineAndOfficialToc(opfPath);
+      const { spinePaths, tocEntries, guideTocFiles, coverImagePaths } = await parseSpineAndOfficialToc(opfPath);
+      // 封面图片的 data URL：解析时就要确定，供后续把对应图片块标记为封面
+      let coverSrc = '';
+      for (const cp of coverImagePaths) {
+        if (imgMap[cp]) { coverSrc = imgMap[cp]; break; }
+      }
+      if (!coverSrc) {
+        const hit = imgPathList.find(p => /cover/i.test(p));
+        if (hit) coverSrc = imgMap[normalizeResPath(hit)] || '';
+      }
+      if (coverSrc && !coverDataUrl) coverDataUrl = coverSrc;
       const allHtml = Object.keys(zip.files)
         .filter(n => !zip.files[n].dir && /\.(xhtml|html|htm)$/i.test(n));
 
@@ -4224,7 +4318,9 @@
           if (last && last.type === 'img' && last.src === src) return;
           const newPage = markChapterStart();
           const bi = rawBlocks.length;
-          rawBlocks.push({ _bi: bi, type: 'img', src, alt: alt || '', w: Number(w) || 0, h: Number(h) || 0, forceNewPage: newPage });
+          // 封面图单独成页并按整页高度显示（见 imgBlockHtml / repaginate 的 isCover 分支）
+          const isCover = Boolean(coverSrc) && src === coverSrc && !rawBlocks.some(b => b.type === 'img' && b.isCover);
+          rawBlocks.push({ _bi: bi, type: 'img', src, alt: alt || '', w: Number(w) || 0, h: Number(h) || 0, forceNewPage: newPage || isCover, isCover });
           bindBlockAnchors(bi);
         };
 
@@ -5340,6 +5436,14 @@
       const alt = esc(item.alt || '');
       const w = Number(item.w) || 0;
       const h = Number(item.h) || 0;
+
+      // 封面：独占一页，按整页高度等比缩放（不套 45vh 的正文插图限高），
+      // 否则 500px 左右的小封面在大屏上会按原始像素显示，显得很小。
+      if (item.isCover) {
+        const coverStyle = (w > 0 && h > 0) ? `aspect-ratio:${w}/${h};` : '';
+        return `<div${biAttr} class="fig-wrap cover-figure flex items-center justify-center" style="height:100%;margin:0;"><img src="${esc(item.src)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${coverStyle}max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="sync" /></div>`;
+      }
+
       const ratio = (w > 0 && h > 0) ? `aspect-ratio:${w}/${h};` : '';
       const sizeStyle = (w > 0 && h > 0)
         ? `width:100%;max-width:min(100%, ${Math.round(w)}px);${ratio}`
@@ -5458,6 +5562,8 @@
           feed(Number(b.w) || 0);
           feed(Number(b.h) || 0);
           feed(b.dead ? 1 : 0);
+          // 封面占满整页，必须纳入指纹，否则旧缓存里的封面仍按 45vh 排版
+          feed(b.isCover ? 1 : 0);
         } else {
           feed(b.text || '');
           feed(b.bold ? 1 : 0);
@@ -5907,12 +6013,17 @@
 
         let geo;
         if (b.type === 'img') {
-          const w = Number(b.w) || availW * 0.8;
-          const h = Number(b.h) || availH * 0.4;
-          const scale = Math.min(1, availW / Math.max(1, w));
-          const shown = Math.min(availH * 0.45, h * scale);
-          // 图片容器使用与 CSS 相同的 0.75rem 上下边距。
-          geo = { h: shown, mt: blockMargin, mb: blockMargin };
+          if (b.isCover) {
+            // 封面独占一页：占满整页可用高度，分页器据此把它单独放一页
+            geo = { h: availH, mt: 0, mb: 0 };
+          } else {
+            const w = Number(b.w) || availW * 0.8;
+            const h = Number(b.h) || availH * 0.4;
+            const scale = Math.min(1, availW / Math.max(1, w));
+            const shown = Math.min(availH * 0.45, h * scale);
+            // 图片容器使用与 CSS 相同的 0.75rem 上下边距。
+            geo = { h: shown, mt: blockMargin, mb: blockMargin };
+          }
         } else {
           geo = getGeo(b);
         }
@@ -6068,11 +6179,18 @@
       }
 
       if (mode === 'scroll') {
+        // 滚动模式没有页高可依，封面按视口高度等比缩放，避免原始像素尺寸显得过小
         pL.innerHTML = `<div style="font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;">${(book.rawBlocks || []).map(blockHtml).join('')}</div>`;
         pR.innerHTML = '';
         applyNoteHighlights(pL);
       } else {
-        const renderLeaf = idx => `<div style="font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;">${((book.pages && book.pages[idx]) || []).map(blockHtml).join('')}</div>`;
+        // 封面独占一页：给它一个可撑满页高的容器，普通插图保持原有流式布局
+        const leafStyle = 'font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;';
+        const renderLeaf = idx => {
+          const items = (book.pages && book.pages[idx]) || [];
+          const onlyCover = items.length === 1 && items[0] && items[0].isCover;
+          return `<div style="${leafStyle}${onlyCover ? 'height:100%;display:flex;align-items:center;justify-content:center;' : ''}">${items.map(blockHtml).join('')}</div>`;
+        };
         // 先生成左右两页的 HTML，再一次性提交。任一页内容生成失败时，
         // 不会出现左页已更新而右页仍停留在上一组页面的不同步状态。
         try {
