@@ -647,6 +647,19 @@
     const isMobile = () => window.innerWidth <= 768;
     const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
+    let readerOpenGeneration = 0;
+    let backgroundPaginationIdleId = null;
+    let backgroundPaginationTimer = 0;
+
+    function cancelBackgroundPaginationSchedule() {
+      if (backgroundPaginationIdleId !== null && typeof window.cancelIdleCallback === 'function') {
+        try { window.cancelIdleCallback(backgroundPaginationIdleId); } catch (error) {}
+      }
+      backgroundPaginationIdleId = null;
+      if (backgroundPaginationTimer) clearTimeout(backgroundPaginationTimer);
+      backgroundPaginationTimer = 0;
+    }
+
     const state = {
       shelves: ['交易', '世界', '小说', '技能'],
       currentNav: 'all',
@@ -833,7 +846,7 @@
     // 按逻辑库名复用连接；升级或打开失败时自动清除缓存。
     const dbConnections = new Map();
 
-    function openDatabase(key, name, storeName) {
+    function openDatabase(key, name, storeName, extraStoreNames = [], version = 1) {
       if (!window.indexedDB) return Promise.resolve(null);
       const cached = dbConnections.get(key);
       if (cached) return cached;
@@ -845,10 +858,15 @@
         if (dbConnections.get(key) === connection) dbConnections.delete(key);
       };
       try {
-        const request = indexedDB.open(name, 1);
+        // v2 增加独立分页缓存仓；不把分页数据混入书籍元数据或云端同步记录。
+        const request = indexedDB.open(name, version);
         request.onupgradeneeded = event => {
           const db = event.target.result;
-          if (!db.objectStoreNames.contains(storeName)) db.createObjectStore(storeName, { keyPath: 'id' });
+          [storeName, ...extraStoreNames].forEach(store => {
+            if (store && !db.objectStoreNames.contains(store)) {
+              db.createObjectStore(store, { keyPath: 'id' });
+            }
+          });
         };
         request.onsuccess = () => {
           const db = request.result;
@@ -863,12 +881,43 @@
       return connection;
     }
 
-    function openDB() { return openDatabase('books', DB_NAME, 'books'); }
+    function openDB() { return openDatabase('books', DB_NAME, 'books', ['bookLayouts'], 2); }
+
+    async function loadBookLayoutDB(bookId) {
+      const db = await openDB();
+      if (!db || !db.objectStoreNames.contains('bookLayouts')) return null;
+      return new Promise(resolve => {
+        try {
+          const req = db.transaction('bookLayouts', 'readonly').objectStore('bookLayouts').get(String(bookId));
+          req.onsuccess = () => resolve(req.result && req.result.layout ? req.result.layout : null);
+          req.onerror = () => resolve(null);
+        } catch (error) {
+          resolve(null);
+        }
+      });
+    }
+
+    async function saveBookLayoutDB(bookId, layout) {
+      const db = await openDB();
+      if (!db || !db.objectStoreNames.contains('bookLayouts') || !bookId || !layout) return false;
+      return new Promise(resolve => {
+        try {
+          const tx = db.transaction('bookLayouts', 'readwrite');
+          tx.objectStore('bookLayouts').put({ id: String(bookId), layout });
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = tx.onabort = () => resolve(false);
+        } catch (error) {
+          resolve(false);
+        }
+      });
+    }
 
     async function saveBookDB(b) {
       const db = await openDB();
       if (!db) return;
       const copy = { ...b, pages: undefined };
+      delete copy._paginationPartial;
+      delete copy._paginationPartialRange;
       db.transaction('books', 'readwrite').objectStore('books').put(copy);
       updateStorageUsageDisplay();
     }
@@ -879,7 +928,12 @@
       await new Promise(res => {
         const tx = db.transaction('books', 'readwrite');
         const store = tx.objectStore('books');
-        books.forEach(b => store.put({ ...b, pages: undefined }));
+        books.forEach(b => {
+          const copy = { ...b, pages: undefined };
+          delete copy._paginationPartial;
+          delete copy._paginationPartialRange;
+          store.put(copy);
+        });
         tx.oncomplete = res;
         tx.onerror = res;
       });
@@ -889,7 +943,10 @@
     async function deleteBookDB(id) {
       const db = await openDB();
       if (db) {
-        db.transaction('books', 'readwrite').objectStore('books').delete(id);
+        const stores = db.objectStoreNames.contains('bookLayouts') ? ['books', 'bookLayouts'] : ['books'];
+        const tx = db.transaction(stores, 'readwrite');
+        tx.objectStore('books').delete(id);
+        if (stores.includes('bookLayouts')) tx.objectStore('bookLayouts').delete(String(id));
         updateStorageUsageDisplay();
       }
     }
@@ -1123,12 +1180,17 @@
 
     // 返回书库：浮窗「返回书库」与 Esc 共用同一套收尾逻辑
     function goBackToLibrary() {
-      // 离开阅读器：跨页逻辑选区不再有效
+      // 离开阅读器：作废尚未完成的后台分页，避免在书库界面继续占用主线程。
+      readerOpenGeneration++;
+      cancelBackgroundPaginationSchedule();
+      if (typeof paginationTasks !== 'undefined') paginationTasks.cancel();
       clearContinuation();
       clearTimeout(saveProgressTimer);
       if (state.currentBook) {
         saveQuickProgress(state.currentBook);
         saveBookDB(state.currentBook);
+        delete state.currentBook._paginationPartial;
+        delete state.currentBook._paginationPartialRange;
       }
       exitFullscreenIfAny();
       $('reader-view').classList.add('hidden');
@@ -3671,7 +3733,8 @@
       const imgMap = {};
       const imgPathList = [];
       let coverDataUrl = '';
-
+      // 注意：图片必须保存为 data URL，不能用 Blob URL。rawBlocks 会存进 IndexedDB，
+      // blob: 地址在页面刷新后失效，healStaleImages 会把它判定为失效图片并整本重新解析。
       for (const [p, entry] of Object.entries(zip.files)) {
         if (entry.dir || !/\.(jpe?g|png|webp|gif|svg|bmp)$/i.test(p)) continue;
         const raw = await entry.async('blob');
@@ -4573,6 +4636,17 @@
       blockIdx = Math.max(0, Math.min((book.rawBlocks || []).length - 1, blockIdx));
       book.lastBlockIndex = blockIdx;
 
+      if (book._paginationPartial && state.readerConfig.viewMode !== 'scroll') {
+        const range = book._paginationPartialRange;
+        const outsidePartial = !range || blockIdx < range.start || blockIdx >= range.end ||
+          (typeof target.pageIndex === 'number' && target.pageIndex >= (book.pages || []).length);
+        if (outsidePartial) {
+          cancelBackgroundPaginationSchedule();
+          const completed = await repaginate();
+          if (!completed || state.currentBook !== book) return;
+        }
+      }
+
       if (state.readerConfig.viewMode === 'scroll') {
         await renderReaderPages();
         requestAnimationFrame(() => {
@@ -4981,9 +5055,17 @@
             chunks.push(value);
             received += value.byteLength;
             if (totalBytes > 0) {
-              // 最高显示 99%，100% 只在完整响应结束后出现。
-              target = Math.min(99, (received / totalBytes) * 99);
+              // 目标值来自实际收到的字节。立即绘制一次，避免缓动尚未触发时长期显示 0%。
+              target = Math.min(99.9, (received / totalBytes) * 100);
+              paintDownloadBar(id, target);
               if (!timer) ease();
+            } else {
+              // 总大小未知时仍显示已收到数据的活动状态；此时不能计算真实百分比。
+              const current = downloadProgress.get(id);
+              if (current && current.indeterminate) {
+                const fill = document.querySelector(`${bookCardSel(id)} .download-bar-fill`);
+                if (fill) fill.style.width = '28%';
+              }
             }
           }
           book.cloudSize = received;
@@ -5011,7 +5093,7 @@
             // 已收到的字节（chunks/received）保留在内存里，不清零：只要页面没刷新、
             // 服务端认 Range，下一次尝试会从这里续传，而不是整文件重下。
             if (received > 0 && totalBytes > 0) {
-              target = Math.min(99, (received / totalBytes) * 99);
+              target = Math.min(99.9, (received / totalBytes) * 100);
               shown = target;
               paintDownloadBar(id, shown);
               updateBookProgressLabel(id, `下载 ${clampPct(target)}%（续传重试中…）`);
@@ -5054,6 +5136,7 @@
     }
 
     async function openBook(book) {
+      const openToken = ++readerOpenGeneration;
       // 换书时清掉上一本书的跨页逻辑选区
       clearContinuation();
       if (book.fileBytes && ((book.parseVer || 0) < PARSE_VERSION || !Array.isArray(book.toc))) {
@@ -5067,8 +5150,10 @@
           await saveBookDB(book);
         } catch (e) {}
       }
+      if (openToken !== readerOpenGeneration) return;
 
       const healed = await healStaleImages(book);
+      if (openToken !== readerOpenGeneration) return;
       if (healed) showToast('已修复本书图片显示');
 
       // 占位书且没有云端路径 —— 没有任何可读内容（同步时云端已删的空占位书会被直接移除，
@@ -5087,6 +5172,7 @@
         showToast(`正在下载《${book.title}》...`);
         try {
           const buf = await downloadCloudBookWithProgress(book);
+          if (openToken !== readerOpenGeneration) return;
           book.fileBytes = buf;
           const parsed = await parseEpubBuffer(buf, book.title);
           book.rawBlocks = parsed.rawBlocks;
@@ -5116,17 +5202,53 @@
       applyThemeColors();
       applyLayoutStyles();
       requestAnimationFrame(async () => {
-        if (state.currentBook !== book) return;
-        const completed = await repaginate();
+        if (openToken !== readerOpenGeneration || state.currentBook !== book) return;
+        const anchorBlock = Math.max(0, Number(book.lastBlockIndex) || 0);
+        const hasReliableBlockAnchor = !(anchorBlock === 0 && Number(book.lastPageIndex) > 0);
+        const completed = await repaginate({
+          initial: true,
+          targetBlockIndex: anchorBlock,
+          allowPartial: hasReliableBlockAnchor
+        });
         if (!completed || state.currentBook !== book) return;
-        if (typeof book.lastBlockIndex === 'number' && book.lastBlockIndex > 0) {
-          if (state.readerConfig.viewMode === 'scroll') {
-            jumpToBookLocation({ blockIndex: book.lastBlockIndex });
+
+        if (state.readerConfig.viewMode === 'scroll') {
+          if (anchorBlock > 0) {
+            jumpToBookLocation({ blockIndex: anchorBlock });
             return;
           }
-          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, book.lastBlockIndex));
+        } else if (hasReliableBlockAnchor) {
+          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchorBlock));
+        } else {
+          state.currentPageIndex = alignPageForMode(book.lastPageIndex || 0);
         }
         renderReaderPages();
+
+        // 当前章节已可读后再补齐全书。期间可以正常阅读已排好的章节；
+        // 到章节末尾时提示后台仍在排版，完成后按原文块索引恢复当前位置。
+        if (book._paginationPartial) {
+          const finishWholeBook = async () => {
+            if (openToken !== readerOpenGeneration || state.currentBook !== book || !$('reader-view') ||
+                $('reader-view').classList.contains('hidden')) return;
+            const keepBlock = Math.max(0, Number(getCurrentReadingBlockIndex()) || anchorBlock);
+            const fullDone = await repaginate({ waitForSelectionClear: true });
+            if (!fullDone || state.currentBook !== book) return;
+            state.currentPageIndex = alignPageForMode(findPageOfBlock(book, keepBlock));
+            renderReaderPages({ skipDbSave: true });
+          };
+          cancelBackgroundPaginationSchedule();
+          if (typeof window.requestIdleCallback === 'function') {
+            backgroundPaginationIdleId = window.requestIdleCallback(() => {
+              backgroundPaginationIdleId = null;
+              finishWholeBook();
+            }, { timeout: 900 });
+          } else {
+            backgroundPaginationTimer = setTimeout(() => {
+              backgroundPaginationTimer = 0;
+              finishWholeBook();
+            }, 120);
+          }
+        }
       });
     }
 
@@ -5140,6 +5262,7 @@
 
     function applyLayoutStyles() {
       // 版式变化会使当前分页任务和待执行的延迟任务同时失效。
+      cancelBackgroundPaginationSchedule();
       paginationTasks.cancel();
       const c = state.readerConfig;
       const root = document.documentElement;
@@ -5282,6 +5405,59 @@
 
     // ==================== 分页 ====================
 
+    // 用于持久分页缓存的轻量内容指纹。只纳入会影响分页断点的内容/样式；
+    // 图片本身的 data URL 不参与哈希，只纳入尺寸与失效状态，避免反复扫描大型 Base64。
+    function getPaginationContentSignature(book) {
+      const blocks = (book && book.rawBlocks) || [];
+      let hash = 2166136261;
+      const feed = value => {
+        const str = String(value == null ? '' : value);
+        for (let i = 0; i < str.length; i++) {
+          hash ^= str.charCodeAt(i);
+          hash = Math.imul(hash, 16777619) >>> 0;
+        }
+        hash ^= 31;
+        hash = Math.imul(hash, 16777619) >>> 0;
+      };
+      feed(book && book.parseVer || 0);
+      feed(blocks.length);
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i] || {};
+        feed(b._bi == null ? i : b._bi);
+        feed(b.type || '');
+        feed(b.forceNewPage ? 1 : 0);
+        if (b.type === 'img') {
+          feed(Number(b.w) || 0);
+          feed(Number(b.h) || 0);
+          feed(b.dead ? 1 : 0);
+        } else {
+          feed(b.text || '');
+          feed(b.bold ? 1 : 0);
+          const spans = Array.isArray(b.spans) ? b.spans : [];
+          feed(spans.length);
+          for (const sp of spans) {
+            feed(sp && sp.text || '');
+            feed(sp && sp.bold ? 1 : 0);
+          }
+        }
+      }
+      return `${blocks.length}:${(hash >>> 0).toString(36)}`;
+    }
+
+    // EPUB spine 文件开头及目录锚点会标记 forceNewPage。
+    // 单页模式可以先排目标段落所在章节；双页模式则必须先知道前文页数奇偶，
+    // 否则章节起始页的左右页对齐可能暂时错误。
+    function getChapterBlockRange(blocks, targetBlockIndex) {
+      if (!Array.isArray(blocks) || !blocks.length) return null;
+      const target = Math.max(0, Math.min(blocks.length - 1, Number(targetBlockIndex) || 0));
+      let start = target;
+      while (start > 0 && !(blocks[start] && blocks[start].forceNewPage)) start--;
+      let end = target + 1;
+      while (end < blocks.length && !(blocks[end] && blocks[end].forceNewPage)) end++;
+      if (end <= start) return null;
+      return { start, end };
+    }
+
     // 统一管理分页任务：开始新任务、布局失效、延迟重排和 UI 让出均走同一入口。
     const paginationTasks = {
       id: 0, timer: 0,
@@ -5295,13 +5471,32 @@
       }
     };
 
-    async function repaginate() {
+    // 后台补齐全书时，不在用户正在划选/连续跨页选中文字时替换可见页 DOM。
+    async function waitForReaderSelectionClear(task) {
+      while (paginationTasks.current(task)) {
+        const selection = window.getSelection();
+        const nativeActive = Boolean(selection && !selection.isCollapsed);
+        const logicalActive = Boolean(contSel && contSel.pending);
+        const popover = $('selection-popover');
+        const popoverActive = Boolean(popover && !popover.classList.contains('hidden'));
+        if (!nativeActive && !logicalActive && !popoverActive) return true;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      return false;
+    }
+
+    async function repaginate(options = {}) {
       const book = state.currentBook;
       if (!book) return false;
       const task = paginationTasks.start(book);
       ensureBlockIndices(book);
+      if (document.fonts && document.fonts.ready) {
+        try { await document.fonts.ready; } catch (error) {}
+        if (!paginationTasks.current(task)) return false;
+      }
 
-      const blocks = book.rawBlocks || [];
+      const allBlocks = book.rawBlocks || [];
+      let blocks = allBlocks;
       const pageLeft = $('page-left');
       const measure = $('page-measure-box');
       if (!pageLeft || !measure) return false;
@@ -5316,7 +5511,15 @@
       const letterSpacing = Number(state.readerConfig.letterSpacing) || 0;
       const blockMargin = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) * 0.75;
       const fontFamily = cs.fontFamily || getComputedStyle(document.documentElement).getPropertyValue('--reader-font-family');
-      const fontLoadState = document.fonts ? document.fonts.status : 'unavailable';
+      let fontLoadState = document.fonts ? document.fonts.status : 'unavailable';
+      if (document.fonts && typeof document.fonts.load === 'function') {
+        try {
+          await document.fonts.load(`${fontSize}px ${fontFamily}`, '中文阅读');
+          await document.fonts.ready;
+        } catch (error) {}
+        if (!paginationTasks.current(task)) return false;
+        fontLoadState = document.fonts.status;
+      }
 
       // 测量区复用真实页面的内容宽度、字体、字距和行高。
       measure.style.width = availW + 'px';
@@ -5341,9 +5544,12 @@
         return out;
       };
 
-      // 缓存按块对象身份保存，并校验文本/样式版本；字体、字号、字距、段距或栏宽变化后自动失效。
+      // 分页缓存必须覆盖所有会改变断点的因素：可用宽高、单双页、字体状态及原书内容指纹。
+      const contentSignature = getPaginationContentSignature(book);
       const layoutKey = [
-        availW.toFixed(2), fontSize, letterSpacing, paraSpacing, fontFamily, fontLoadState
+        'layout-v2', availW.toFixed(2), availH.toFixed(2), state.readerConfig.viewMode,
+        fontSize, letterSpacing, paraSpacing, fontFamily, fontLoadState,
+        lineH.toFixed(2), blockMargin.toFixed(2), contentSignature
       ].join('|');
       const geoCache = repaginate.geoCache || (repaginate.geoCache = new WeakMap());
       const readCachedGeo = b => {
@@ -5363,35 +5569,6 @@
           spans: b.spans,
           geo
         });
-      };
-
-      // 图片按 EPUB 尺寸单独计算；文本块按批次测量并缓存。
-      const missing = [];
-      for (const b of blocks) {
-        if (!b || b.type === 'img' || readCachedGeo(b)) continue;
-        missing.push(b);
-      }
-      const MEASURE_BATCH_SIZE = 160;
-      const YIELD_EVERY_BLOCKS = MEASURE_BATCH_SIZE * 4;
-      for (let i = 0; i < missing.length; i += MEASURE_BATCH_SIZE) {
-        if (!paginationTasks.current(task)) return false;
-        const batch = missing.slice(i, i + MEASURE_BATCH_SIZE);
-        const geos = measureBlocks(batch);
-        for (let j = 0; j < batch.length; j++) {
-          writeCachedGeo(batch[j], geos[j] || { h: lineH, mt: 0, mb: paraSpacing });
-        }
-        // 每处理 640 个块让出主线程，并检查任务是否仍有效。
-        if (i + batch.length < missing.length && (i + batch.length) % YIELD_EVERY_BLOCKS === 0) {
-          if (!(await paginationTasks.yield(task))) return false;
-        }
-      }
-
-      const getGeo = b => {
-        const hit = readCachedGeo(b);
-        if (hit) return hit;
-        const geo = measureBlocks([b])[0] || { h: lineH, mt: 0, mb: paraSpacing };
-        writeCachedGeo(b, geo);
-        return geo;
       };
 
       // 对带颜色/粗体 span 的段落切片，避免跨页后前半段仍渲染整段原始 spans。
@@ -5428,6 +5605,101 @@
           // 片段在原文块内的起始字符偏移：跨页划选靠它把 DOM 端点还原成原文区间
           _start: (Number(b._start) || 0) + start
         };
+      };
+
+      // 先尝试恢复 IndexedDB 中的完整分页断点。每个断点只保存原始块索引，
+      // 若段落被拆开才额外保存字符起止位置，不重复保存整段文本。
+      const sourceByBi = new Map();
+      allBlocks.forEach((b, i) => {
+        if (b && typeof b._bi === 'number') sourceByBi.set(b._bi, b);
+        else if (b) sourceByBi.set(i, b);
+      });
+      const restorePersistedLayout = layout => {
+        if (!layout || layout.version !== 2 || layout.key !== layoutKey ||
+            !Array.isArray(layout.pages) || layout.pages.length === 0) return null;
+        const restored = [];
+        for (const pageSpec of layout.pages) {
+          if (!Array.isArray(pageSpec)) return null;
+          const page = [];
+          for (const spec of pageSpec) {
+            if (!Array.isArray(spec) || !Number.isInteger(spec[0])) return null;
+            const source = sourceByBi.get(spec[0]);
+            if (!source) return null;
+            if (spec.length >= 3) {
+              const start = Number(spec[1]), end = Number(spec[2]);
+              if (source.type !== 'p' || !Number.isInteger(start) || !Number.isInteger(end) ||
+                  start < 0 || end <= start || end > String(source.text || '').length) return null;
+              page.push(paragraphFragment(source, start, end));
+            } else {
+              page.push(source);
+            }
+          }
+          restored.push(page);
+        }
+        return restored;
+      };
+
+      let persistedLayout = null;
+      try {
+        persistedLayout = await loadBookLayoutDB(book.id);
+      } catch (error) {}
+      if (!paginationTasks.current(task)) return false;
+      const cachedPages = restorePersistedLayout(persistedLayout);
+      if (cachedPages) {
+        book.pages = cachedPages;
+        book._paginationPartial = false;
+        delete book._paginationPartialRange;
+        const byBlock = new Map();
+        for (let pageIndex = 0; pageIndex < book.pages.length; pageIndex++) {
+          for (const item of book.pages[pageIndex]) {
+            if (item && typeof item._bi === 'number' && !byBlock.has(item._bi)) {
+              byBlock.set(item._bi, pageIndex);
+            }
+          }
+        }
+        pageIndexCache.set(book, { pages: book.pages, byBlock });
+        measure.innerHTML = '';
+        return paginationTasks.current(task);
+      }
+
+      // 冷启动时先排上次阅读位置所在章节。仅用于单页模式，避免双页章节奇偶对齐偏差。
+      let partialRange = null;
+      const targetBlock = Number(options.targetBlockIndex ?? book.lastBlockIndex ?? 0);
+      if (options.initial === true && options.allowPartial !== false &&
+          !isDual && state.readerConfig.viewMode === 'single') {
+        const candidate = getChapterBlockRange(allBlocks, targetBlock);
+        if (candidate && candidate.end - candidate.start < allBlocks.length * 0.8) {
+          partialRange = candidate;
+          blocks = allBlocks.slice(candidate.start, candidate.end);
+        }
+      }
+
+      // 仅测量当前待排章节的文本块；完整排版会在后台分批测量其余内容。
+      const missing = [];
+      for (const b of blocks) {
+        if (!b || b.type === 'img' || readCachedGeo(b)) continue;
+        missing.push(b);
+      }
+      const MEASURE_BATCH_SIZE = 160;
+      const YIELD_EVERY_BLOCKS = MEASURE_BATCH_SIZE * 4;
+      for (let i = 0; i < missing.length; i += MEASURE_BATCH_SIZE) {
+        if (!paginationTasks.current(task)) return false;
+        const batch = missing.slice(i, i + MEASURE_BATCH_SIZE);
+        const geos = measureBlocks(batch);
+        for (let j = 0; j < batch.length; j++) {
+          writeCachedGeo(batch[j], geos[j] || { h: lineH, mt: 0, mb: paraSpacing });
+        }
+        if (i + batch.length < missing.length && (i + batch.length) % YIELD_EVERY_BLOCKS === 0) {
+          if (!(await paginationTasks.yield(task))) return false;
+        }
+      }
+
+      const getGeo = b => {
+        const hit = readCachedGeo(b);
+        if (hit) return hit;
+        const geo = measureBlocks([b])[0] || { h: lineH, mt: 0, mb: paraSpacing };
+        writeCachedGeo(b, geo);
+        return geo;
       };
 
       // 为需要拆分的段落只渲染一次完整 DOM，再通过 Range 读取不同前缀的实际排版高度。
@@ -5671,6 +5943,11 @@
       if (cur.length) pages.push(cur);
       measure.innerHTML = '';
 
+      if (!partialRange && options.waitForSelectionClear) {
+        const selectionClear = await waitForReaderSelectionClear(task);
+        if (!selectionClear || !paginationTasks.current(task)) return false;
+      }
+
       // 不合并连续的纯图片页：原分页器已按可用高度拆页，合并会重新制造超高页，
       // 而页面容器 overflow:hidden，超出部分可能被静默裁切。
       const merged = pages.map(pg => pg.slice());
@@ -5684,6 +5961,13 @@
       }
 
       book.pages = merged.length ? merged : [[{ _bi: 0, type: 'p', text: '暂无内容' }]];
+      book._paginationPartial = !!partialRange;
+      if (partialRange) {
+        book._paginationPartialRange = partialRange;
+      } else {
+        delete book._paginationPartialRange;
+      }
+
       const byBlock = new Map();
       for (let pageIndex = 0; pageIndex < book.pages.length; pageIndex++) {
         for (const item of book.pages[pageIndex]) {
@@ -5693,6 +5977,26 @@
         }
       }
       pageIndexCache.set(book, { pages: book.pages, byBlock });
+
+      // 完整分页只存紧凑断点；段落正文始终以 rawBlocks 为唯一数据源。
+      // 空数组代表双页章节对齐产生的空白页。
+      if (!partialRange && paginationTasks.current(task)) {
+        const compactPages = book.pages.map(page => page.map(item => {
+          if (!item || typeof item._bi !== 'number') return null;
+          const source = sourceByBi.get(item._bi);
+          if (!source) return null;
+          if (item.type === 'p' && source.type === 'p') {
+            const start = Math.max(0, Number(item._start) || 0);
+            const end = start + String(item.text || '').length;
+            const sourceLength = String(source.text || '').length;
+            if (start !== 0 || end !== sourceLength) return [item._bi, start, end];
+          }
+          return [item._bi];
+        }).filter(Boolean));
+        try {
+          await saveBookLayoutDB(book.id, { version: 2, key: layoutKey, pages: compactPages });
+        } catch (error) {}
+      }
       return paginationTasks.current(task);
     }
 
@@ -5726,7 +6030,9 @@
       }
 
       const stepSpan = mode === 'dual' ? 2 : 1;
-      book.progressPercent = Math.min(100, Math.max(0.05, (Math.min(total, state.currentPageIndex + stepSpan) / total) * 100));
+      book.progressPercent = book._paginationPartial
+        ? Math.min(100, Math.max(0.05, ((Math.max(0, Number(book.lastBlockIndex) || 0) + 1) / Math.max(1, (book.rawBlocks || []).length)) * 100))
+        : Math.min(100, Math.max(0.05, (Math.min(total, state.currentPageIndex + stepSpan) / total) * 100));
       if (opts && opts.skipDbSave) {
         saveQuickProgress(book);
       } else {
@@ -5765,7 +6071,10 @@
       const total = state.currentBook.pages.length;
       const next = state.currentPageIndex + dir * step;
       if (next < 0) return showToast('已经是第一页');
-      if (next >= total) return showToast('已经是最后一页');
+      if (next >= total) {
+        if (state.currentBook._paginationPartial) return showToast('本章已排版完，正在后台排版全书其余章节');
+        return showToast('已经是最后一页');
+      }
       // 翻页前把原生选区固化成原文区间（逻辑选区），下一页继续沿用
       const resume = captureContinuationSnapshot();
       state.currentPageIndex = next;
