@@ -32,11 +32,16 @@
     .paged-leaf > div > :first-child { margin-top: 0 !important; }
     .paged-leaf > div > :last-child { margin-bottom: 0 !important; }
     #reader-view.mobile-controls-active .corner-float-btn { opacity: 1 !important; pointer-events: auto !important; }
-    @media (hover: none) {
-      #fs-sense-zone { pointer-events: none !important; }
-      #fs-sense-zone #reader-fullscreen-toggle { pointer-events: none; }
-      #reader-view.mobile-controls-active #fs-sense-zone #reader-fullscreen-toggle { pointer-events: auto; }
-    }
+    /* 悬浮按钮感应区：只负责「靠近时显示按钮」，绝不拦截指针。
+       否则从左上角/顶部正中/左侧中部开始划选时，鼠标事件会落在感应区上而够不到文字。
+       按钮的显示由 JS 驱动（见阅读器初始化里的「悬浮按钮感应区」），感应区本身 pointer-events:none。 */
+    .float-btn-zone { pointer-events: none !important; }
+    .float-btn-zone .corner-float-btn { pointer-events: none; opacity: 0; transition: opacity .15s ease, transform .15s ease, background-color .15s ease; }
+    .float-btn-zone.is-hot .corner-float-btn,
+    .float-btn-zone .corner-float-btn:hover,
+    .float-btn-zone .corner-float-btn:focus-visible { opacity: 1; pointer-events: auto; }
+    /* 正在拖选文字时彻底让位：按钮既不拦截指针也不显示，避免遮挡刚划出的选区 */
+    #reader-view.is-selecting .float-btn-zone .corner-float-btn { opacity: 0 !important; pointer-events: none !important; }
     @keyframes cloudPulse { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-1.5px); } }
     .cloud-btn-hover:hover svg .cloud-arrow { animation: cloudPulse 1.2s ease-in-out infinite; }
 
@@ -61,10 +66,10 @@
       animation: uploadBarShine 1.15s linear infinite;
     }
     @keyframes uploadBarShine { 0% { transform: translateX(-120%); } 100% { transform: translateX(320%); } }
-    .upload-ring { animation: uploadRingSpin .95s linear infinite; }
+    .upload-ring, .download-ring { animation: uploadRingSpin .95s linear infinite; }
     @keyframes uploadRingSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-    .upload-bar-fail { background: linear-gradient(90deg, #f87171 0%, #ef4444 100%) !important; box-shadow: 0 0 10px rgba(239,68,68,.85) !important; }
-    .upload-bar-fail::after { animation: none !important; background: none !important; }
+    .upload-bar-fail, .download-bar-fail { background: linear-gradient(90deg, #f87171 0%, #ef4444 100%) !important; box-shadow: 0 0 10px rgba(239,68,68,.85) !important; }
+    .upload-bar-fail::after, .download-bar-fail::after { animation: none !important; background: none !important; }
     @keyframes cloudBadgePop {
       0%   { opacity: 0; transform: scale(.4) translateY(4px); }
       55%  { opacity: 1; transform: scale(1.12) translateY(0); }
@@ -97,19 +102,31 @@
       from { transform: translateX(-120%); }
       to { transform: translateX(430%); }
     }
-    .download-ring { animation: uploadRingSpin .95s linear infinite; }
     @media (prefers-reduced-motion: reduce) {
+      .upload-bar-fill, .upload-bar-fill::after, .upload-ring, .cloud-badge-pop,
       .download-bar-fill, .download-bar-fill::after, .download-ring { animation: none !important; }
     }
-    @media (prefers-reduced-motion: reduce) {
-      .upload-bar-fill, .upload-bar-fill::after, .upload-ring, .cloud-badge-pop { animation: none !important; }
-    }
-    @keyframes noteSyncSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-    #notes-sync-btn.is-syncing svg { animation: noteSyncSpin 1.4s linear infinite; }
+    #notes-sync-btn.is-syncing svg { animation: uploadRingSpin 1.4s linear infinite; }
     .note-card-text {
       -webkit-text-stroke: 0.35px currentColor;
       text-shadow: 0.2px 0 0 currentColor, -0.2px 0 0 currentColor;
     }
+    /* 笔记卡片：摘抄区固定 3 行（26px × 3），超出部分滚动。
+       高度取行高的整数倍，不会露出第 4 行的半截文字。 */
+    .note-quote-scroll {
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: #d4cec2 transparent;
+      padding-right: 6px;
+      flex: none;
+      height: 78px;
+    }
+    .note-quote-scroll > p { line-height: 26px; margin: 0; }
+    .note-quote-scroll::-webkit-scrollbar { width: 6px; }
+    .note-quote-scroll::-webkit-scrollbar-track { background: transparent; }
+    .note-quote-scroll::-webkit-scrollbar-thumb { background: #d4cec2; border-radius: 3px; }
+    .note-quote-scroll::-webkit-scrollbar-thumb:hover { background: #b9b2a4; }
     @media (max-width: 768px) {
       #library-sidebar { position: fixed; inset: 0 auto 0 0; z-index: 45; background: #fff; box-shadow: 4px 0 24px rgba(0,0,0,.14); transition: transform .22s ease; }
       #library-sidebar.mobile-closed { transform: translateX(-100%); }
@@ -361,11 +378,11 @@
         </div>
 
         <div class="pt-2 flex flex-col gap-2">
-          <button id="gh-connect-pull-btn" type="button" class="w-full py-2.5 rounded-2xl bg-[#3b3b3b] hover:bg-black text-white font-medium text-sm transition cursor-pointer">
-            保存并拉取私有仓书库
+          <button id="gh-connect-pull-btn" type="button" title="只读取云端，不上传任何内容" class="w-full py-2.5 rounded-2xl bg-[#3b3b3b] hover:bg-black text-white font-medium text-sm transition cursor-pointer">
+            拉取私有仓书库
           </button>
           <div class="grid grid-cols-2 gap-2">
-            <button id="hub-sync-shelves-btn" type="button" class="py-2 rounded-xl border border-neutral-300 hover:bg-neutral-100 text-neutral-700 text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+            <button id="hub-sync-shelves-btn" type="button" title="按本地书架整理云端文件夹结构；只整理，不上传书籍" class="py-2 rounded-xl border border-neutral-300 hover:bg-neutral-100 text-neutral-700 text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
               🔄 同步书架
             </button>
             <button id="gh-clear-config-btn" type="button" class="py-2 rounded-xl border border-red-200 hover:bg-red-50 text-red-600 text-xs font-medium transition cursor-pointer">
@@ -453,28 +470,28 @@
       <div id="book-stage" class="relative w-full h-full border border-[#bfbab0] overflow-hidden flex flex-col transition-colors duration-150" style="background-color: var(--reader-bg); color: var(--reader-text); filter: brightness(var(--reader-brightness));">
         
         <!-- 顶部正中沉浸全屏切换 -->
-        <div id="fs-sense-zone" class="group absolute top-0 left-1/2 -translate-x-1/2 w-28 h-14 z-30 flex items-start justify-center pt-2">
-          <button id="reader-fullscreen-toggle" type="button" title="切换沉浸全屏" class="corner-float-btn opacity-0 group-hover:opacity-100 transition-all duration-150 w-9 h-9 rounded-full bg-black/[0.05] hover:bg-black/[0.12] active:scale-95 text-[#59524c] hover:text-[#2f2a25] flex items-center justify-center backdrop-blur-sm cursor-pointer shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04]">
+        <div id="fs-sense-zone" class="float-btn-zone absolute top-0 left-1/2 -translate-x-1/2 w-28 h-14 z-30 flex items-start justify-center pt-2">
+          <button id="reader-fullscreen-toggle" type="button" title="切换沉浸全屏" class="corner-float-btn w-9 h-9 rounded-full bg-black/[0.05] hover:bg-black/[0.12] active:scale-95 text-[#59524c] hover:text-[#2f2a25] flex items-center justify-center backdrop-blur-sm cursor-pointer shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04]">
             <svg id="fs-icon-expand" class="w-[15px] h-[15px]" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 00-2 2v4"/><path d="M14 20h4a2 2 0 002-2v-4"/><path d="M20 10V6a2 2 0 00-2-2h-4"/><path d="M4 14v4a2 2 0 002 2h4"/></svg>
             <svg id="fs-icon-shrink" class="w-[15px] h-[15px] hidden" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M9 4v3a2 2 0 01-2 2H4"/><path d="M15 20v-3a2 2 0 012-2h3"/><path d="M20 9h-3a2 2 0 01-2-2V4"/><path d="M4 15h3a2 2 0 012 2v3"/></svg>
           </button>
         </div>
 
         <!-- 悬浮两角感应按钮：左上返回、右上设置 -->
-        <div class="group absolute top-0 left-0 w-24 h-[72px] z-30 flex items-start justify-start p-2.5">
-          <button id="reader-home-trigger" type="button" title="返回书库" class="corner-float-btn opacity-0 group-hover:opacity-100 transition w-10 h-10 rounded-full bg-black/[0.05] hover:bg-black/[0.12] flex items-center justify-center text-[#59524c] hover:text-[#2f2a25] shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04] cursor-pointer">
+        <div id="home-sense-zone" class="float-btn-zone absolute top-0 left-0 w-24 h-[72px] z-30 flex items-start justify-start p-2.5">
+          <button id="reader-home-trigger" type="button" title="返回书库" class="corner-float-btn w-10 h-10 rounded-full bg-black/[0.05] hover:bg-black/[0.12] flex items-center justify-center text-[#59524c] hover:text-[#2f2a25] shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04] cursor-pointer">
             <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M10 19l-7-7m0 0l7-7m-7 7h18"/></svg>
           </button>
         </div>
-        <div class="group absolute top-0 right-0 w-24 h-[72px] z-30 flex items-start justify-end p-2.5">
-          <button id="reader-settings-trigger" type="button" title="阅读选项" class="corner-float-btn opacity-0 group-hover:opacity-100 transition w-10 h-10 rounded-full bg-black/[0.05] hover:bg-black/[0.12] flex items-center justify-center text-[#59524c] hover:text-[#2f2a25] shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04] cursor-pointer">
+        <div id="settings-sense-zone" class="float-btn-zone absolute top-0 right-0 w-24 h-[72px] z-30 flex items-start justify-end p-2.5">
+          <button id="reader-settings-trigger" type="button" title="阅读选项" class="corner-float-btn w-10 h-10 rounded-full bg-black/[0.05] hover:bg-black/[0.12] flex items-center justify-center text-[#59524c] hover:text-[#2f2a25] shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04] cursor-pointer">
             <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg>
           </button>
         </div>
 
         <!-- 左侧中心：目录 / 书签 -->
-        <div class="group absolute top-1/2 left-0 -translate-y-1/2 w-14 h-28 z-30 flex items-center justify-start pl-2">
-          <button id="reader-toc-trigger" type="button" title="目录与书签" class="corner-float-btn opacity-0 group-hover:opacity-100 transition w-10 h-10 rounded-full bg-black/[0.05] hover:bg-black/[0.12] flex items-center justify-center text-[#59524c] hover:text-[#2f2a25] shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04] cursor-pointer">
+        <div id="toc-sense-zone" class="float-btn-zone absolute top-1/2 left-0 -translate-y-1/2 w-14 h-28 z-30 flex items-center justify-start pl-2">
+          <button id="reader-toc-trigger" type="button" title="目录与书签" class="corner-float-btn w-10 h-10 rounded-full bg-black/[0.05] hover:bg-black/[0.12] flex items-center justify-center text-[#59524c] hover:text-[#2f2a25] shadow-[0_1px_4px_rgba(0,0,0,0.08)] border border-black/[0.04] cursor-pointer">
             <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 015.5 4H9v16H5.5A1.5 1.5 0 014 18.5v-13z"/><path d="M9 4h9.5A1.5 1.5 0 0120 5.5v13a1.5 1.5 0 01-1.5 1.5H9"/><path d="M12.5 9h4M12.5 13h4"/></svg>
           </button>
         </div>
@@ -610,10 +627,10 @@
     <!-- ==================== 划线弹窗 ==================== -->
     <div id="selection-popover" class="hidden fixed z-[60] bg-[#fbfbfb] rounded-2xl shadow-[0_8px_28px_rgba(0,0,0,0.18)] border border-neutral-200/70 px-3 py-2 flex items-center gap-3 select-none">
       <button id="sel-note-btn" type="button" title="添加笔记（可写备注）" class="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-neutral-100 cursor-pointer text-[#1f6b4a]">
-        <svg class="w-[19px] h-[19px]" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M4 20l4.5-1.2L20 7.3a2 2 0 000-2.8l-.5-.5a2 2 0 00-2.8 0L5.2 15.5 4 20z"/></svg>
+        <svg class="w-[19px] h-[19px]" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M12 2.8l5.6 7.4-3 8.6H9.4l-3-8.6L12 2.8z"/><path d="M12 2.8v5.6"/><circle cx="12" cy="10.6" r="1.5"/><path d="M9 21.2h6"/></svg>
       </button>
       <button id="sel-quote-btn" type="button" title="仅摘抄（不写备注）" class="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-neutral-100 cursor-pointer text-[#2b5fa8]">
-        <svg class="w-[19px] h-[19px]" fill="currentColor" viewBox="0 0 24 24"><rect x="4" y="6" width="12" height="12" rx="2"/><path d="M17 9.5l3.2-1.9a.6.6 0 01.9.5v7.8a.6.6 0 01-.9.5L17 14.5z"/></svg>
+        <svg class="w-[19px] h-[19px]" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="4" y="3.5" width="16" height="17" rx="2.2"/><path d="M8 8.5h8M8 12h8M8 15.5h4.5"/></svg>
       </button>
       <button id="sel-copy-btn" type="button" title="复制" class="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-neutral-100 cursor-pointer text-[#c07419]">
         <svg class="w-[19px] h-[19px]" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 012-2h8"/></svg>
@@ -1185,7 +1202,7 @@
       // 离开阅读器：作废尚未完成的后台分页，避免在书库界面继续占用主线程。
       readerOpenGeneration++;
       cancelBackgroundPaginationSchedule();
-      if (typeof paginationTasks !== 'undefined') paginationTasks.cancel();
+      paginationTasks.cancel();
       clearContinuation();
       clearTimeout(saveProgressTimer);
       if (state.currentBook) {
@@ -1290,7 +1307,7 @@
 
     // ==================== GitHub REST API 私有仓直连 & 文件夹书架同步 ====================
     function updateCloudIndicator() {
-      const connected = Boolean(state.github.owner && state.github.repo && state.github.token);
+      const connected = isCloudConnected();
       $('cloud-status-dot').className = `absolute top-2 right-2 w-2.5 h-2.5 rounded-full ring-2 ring-white transition-colors ${connected ? 'bg-emerald-500' : 'bg-neutral-400'}`;
       const badge = $('cloud-conn-badge');
       badge.textContent = connected ? `已连 ${state.github.owner}/${state.github.repo}` : '未连接';
@@ -1437,9 +1454,12 @@
     }
 
     // Contents API 对 1 MB 以上文件应使用 object/raw media type；这里仅读取元数据，不拉取整本 EPUB。
+    // 两个读取函数请求的是同一个 URL，只取字段不同，共用这一处地址构造。
+    const cloudContentsMetaUrl = path =>
+      `${repoApiBase()}/contents/${encodeRepoPath(path)}?ref=${encodeURIComponent(state.github.branch || 'main')}&_t=${Date.now()}`;
+
     async function getCloudFileSha(path) {
-      const branch = state.github.branch || 'main';
-      const url = `${repoApiBase()}/contents/${encodeRepoPath(path)}?ref=${encodeURIComponent(branch)}&_t=${Date.now()}`;
+      const url = cloudContentsMetaUrl(path);
       let lastErr = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         const ctrl = new AbortController();
@@ -1472,8 +1492,7 @@
     }
 
     async function getCloudFileSize(path) {
-      const branch = state.github.branch || 'main';
-      const url = `${repoApiBase()}/contents/${encodeRepoPath(path)}?ref=${encodeURIComponent(branch)}&_t=${Date.now()}`;
+      const url = cloudContentsMetaUrl(path);
       const ctrl = new AbortController();
       const timeout = setTimeout(() => ctrl.abort(), 60000);
       try {
@@ -1607,7 +1626,7 @@
       updateBookProgressLabel(id, '准备文件 0%');
 
       try {
-        const path = await uploadBookToCloud(book, (pct, stageText, meta) => {
+        const path = await uploadBookToCloud(book, (pct, _stageText, meta) => {
           const current = uploadProgress.get(id) || { phase: 'uploading', percent: 0 };
           if (meta && meta.preparing) {
             const prepPercent = clampPct(pct);
@@ -1768,12 +1787,12 @@
         // ========================= 拉取规则 =========================
         // 规则 1：云端每一本都无条件映射到本地。
         //         - 本地已有对应记录 → 补上/刷新云标志
-        //         - 本地没有 → 新建「占位书」（只有书目信息 + cloudPath，点开才下载）
-        // 规则 2：本地有、云端没有的书完全不动：
-        //         - 原本有云标志的 → 失去云标志，转为本地临时阅读
+        //         - 本地没有 → 新建「占位书」（封面占位 + 云标志，点开才下载）
+        // 规则 2：本地有、云端没有 → 只清云标，其他事一概不做。
+        //         书、内容、进度、书签、笔记全部保留，照常可读。
+        //         - 原本有云标志的 → 摘掉 cloudPath/cloudSha，打上 cloudMissing，
+        //           卡片显示「云朵 + 斜杠」浅灰标（text-neutral-400）
         //         - 原本就没云标志（普通导入）→ 不受任何影响
-        // 唯一例外：纯占位书（本地从没下载过内容）在云端消失 → 直接移除，
-        //         因为它没有任何可读内容，留着一张点不开的卡片只会误导。
         // ============================================================
         const toSave = [];
         // 本轮已被认领的本地记录；一条记录只对应一本云端书，避免同名条目互相挤占
@@ -1781,11 +1800,8 @@
 
         const findMatchForEntry = (entry, fileName, title) => {
           const free = state.books.filter(b => b && !claimedIds.has(b.id));
-          return free.find(b => b.cloudSha && b.cloudSha === entry.sha)
-            || free.find(b => b.cloudPath && b.cloudPath === entry.path)
-            || free.find(b => b.fileName && b.fileName === fileName)
-            || free.find(b => String(b.title || '') === title)
-            || null;
+          // 只按内容哈希匹配：sha 相同即同一份文件，其余一概不看。
+          return free.find(b => b.cloudSha && b.cloudSha === entry.sha) || null;
         };
 
         // 占位书 id 由云路径派生，保证反复同步不会重复建卡
@@ -1859,24 +1875,16 @@
         // 这种时候不能反推「云端没有」，否则会把一大片书误判成已删除。
         const treeTruncated = Boolean(treeData.truncated);
 
-        // ==================== 规则 2：云端没有的本地书 ====================
-        const lostCloudFlags = [];   // 失去云标志，转本地阅读，并打「云端已放弃」标记
-        const removedPlaceholders = []; // 纯占位书 → 移除
+        // ==================== 规则 2：本地有、云端没有 → 只清云标，不删书 ====================
+        // 有云标的：摘掉 cloudPath/cloudSha，打上 cloudMissing，卡片显示「云朵 + 斜杠」浅灰标。
+        // 其他一律不动（书、内容、进度、书签、笔记全部保留，照常可读）。
+        const lostCloudFlags = [];
         if (!treeTruncated) {
           state.books.slice().forEach(bk => {
             if (claimedIds.has(bk.id)) return;
             // 从未有过云标志的本地书（普通导入）→ 完全不受影响
             if (!bk.cloudPath && !bk.cloudSha && !bk.cloudMissing) return;
 
-            const hasLocalContent = Boolean(bk.fileBytes) || (Array.isArray(bk.rawBlocks) && bk.rawBlocks.length > 0);
-            if (!hasLocalContent) {
-              // 纯占位书：没有任何可读内容，云端也没了 → 移除，不留点不开的空卡
-              removedPlaceholders.push(bk);
-              return;
-            }
-            // 本地有内容：摘掉云标志，继续当本地书读。
-            // cloudMissing 保留为 true —— 卡片上会显示「云朵打斜杠」的灰云标记，
-            // 表示这本书云端已经放弃了，和从未上过云的普通导入书区分开。
             bk.cloudPath = '';
             bk.cloudSha = '';
             bk.cloudMissing = true;
@@ -1886,11 +1894,6 @@
         }
 
         if (toSave.length) await saveBooksBatchDB(toSave);
-        for (const bk of removedPlaceholders) {
-          const idx = state.books.findIndex(b => b.id === bk.id);
-          if (idx !== -1) state.books.splice(idx, 1);
-          await deleteBookDB(bk.id);
-        }
         savePrefs();
         updateCloudIndicator();
         renderShelves();
@@ -1899,12 +1902,11 @@
         $('cloud-hub-modal').classList.add('hidden');
         const doneBits = [`同步完成：云端 ${bookEntries.length} 本已全部映射到本地`];
         if (createdCount) doneBits.push(`新增 ${createdCount} 本占位书`);
-        if (lostCloudFlags.length) doneBits.push(`${lostCloudFlags.length} 本失去云标志转为本地阅读`);
-        if (removedPlaceholders.length) doneBits.push(`移除 ${removedPlaceholders.length} 本云端已删的空占位书`);
-        if (treeTruncated) doneBits.push('仓库过大目录树被截断，本次未清理云端已删的书');
+        if (lostCloudFlags.length) doneBits.push(`${lostCloudFlags.length} 本已清除云标志`);
+        if (treeTruncated) doneBits.push('仓库过大目录树被截断，本次未处理云端已删的书');
         showToast(doneBits.join('，'));
       } catch (err) {
-        console.error(err);
+        console.error('[OneReader] 拉取私有仓失败：', err);
         progBox.classList.add('hidden');
         showToast('连接失败：请核对用户名、仓库名或 Token');
       }
@@ -1973,12 +1975,15 @@
         oldBlobs.forEach(item => {
           if (!/\.epub$/i.test(item.path)) return;
           const fileName = item.path.split('/').pop();
-          const localBook = state.books.find(b => b.cloudPath === item.path || b.cloudSha === item.sha || b.fileName === fileName);
+          const localBook = state.books.find(b => b.cloudSha === item.sha);
+          // 只移动文件夹，不改文件名：云端叫什么就还叫什么，文件名属于书籍内容的一部分。
           let targetPath = item.path;
           if (localBook) {
             const validShelf = (localBook.shelf && state.shelves.includes(localBook.shelf)) ? localBook.shelf : '';
             localBook.shelf = validShelf;
-            targetPath = validShelf ? `${validShelf}/${localBook.fileName || fileName}` : (localBook.fileName || fileName);
+            targetPath = validShelf ? `${validShelf}/${fileName}` : fileName;
+            // 目标路径已被别的文件占用（同书架下有同名文件）→ 保持原位，绝不丢弃这一本
+            if (usedPaths.has(targetPath) && targetPath !== item.path) targetPath = item.path;
             if (localBook.cloudPath !== targetPath || localBook.cloudSha !== item.sha) {
               localBook.cloudPath = targetPath;
               localBook.cloudSha = item.sha;
@@ -2059,7 +2064,7 @@
         progBox.classList.add('hidden');
         showToast('已同步书架结构到云端仓库');
       } catch (e) {
-        console.error(e);
+        console.error('[OneReader] 同步书架失败：', e);
         progBox.classList.add('hidden');
         showToast(`同步书架失败：${e.message || '请检查仓库权限'}`);
       } finally {
@@ -2198,18 +2203,18 @@
         const bookExists = Boolean(n.bookFile && state.books.some(b => b.fileName === n.bookFile));
         const card = document.createElement('div');
         card.className = 'relative bg-white rounded-2xl border border-neutral-200/80 shadow-[0_1px_4px_rgba(0,0,0,0.04)] p-4 flex flex-col';
-        card.style.height = '290px';
+        card.style.height = '330px';
         card.style.fontFamily = 'var(--reader-font-family)';
         card.innerHTML = `
-          <div class="text-[13.5px] text-neutral-500 shrink-0 note-card-text">${fmtNoteTime(n.createdAt)}</div>
+          <div class="text-[13.5px] text-[#3a3a3a] shrink-0 note-card-text">${fmtNoteTime(n.createdAt)}</div>
           <div class="shrink-0 mt-4" style="height:96px;">
             ${n.content ? `<p class="note-card-text select-text text-[15.5px] leading-relaxed text-[#2f2f2f] overflow-hidden whitespace-pre-wrap" style="display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;">${esc(n.content)}</p>` : ''}
           </div>
-          <div class="flex-1 min-h-0">
-            <p class="note-card-text select-text text-[15.5px] leading-relaxed text-[#3a3a3a] overflow-hidden whitespace-pre-wrap" style="display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;">${esc(n.quote)}</p>
+          <div class="shrink-0 mt-3 note-quote-scroll">
+            <p class="note-card-text select-text text-[15.5px] text-[#3a3a3a] whitespace-pre-wrap">${esc(n.quote)}</p>
           </div>
-          <div class="shrink-0 mt-2">
-            <div class="text-[12px] text-neutral-400 truncate text-right">来自《${esc(n.bookTitle || '')}》${esc(n.chapter || '')}</div>
+          <div class="shrink-0 mt-6">
+            <div class="text-[12px] text-[#3a3a3a] truncate text-right note-card-text">来自《${esc(n.bookTitle || '')}》</div>
             <div class="flex items-center justify-end gap-1 mt-1.5">
               <button type="button" class="note-edit w-7 h-7 flex items-center justify-center rounded-lg hover:bg-neutral-100 text-neutral-600 cursor-pointer" title="编辑备注">
                 <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M4 20l4.5-1.2L20 7.3a2 2 0 000-2.8l-.5-.5a2 2 0 00-2.8 0L5.2 15.5 4 20z"/></svg>
@@ -2706,14 +2711,13 @@
       setTimeout(() => $('note-editor-content').focus(), 60);
     }
 
-    let editorMountParent = null;
     function mountNoteEditor() {
       const modal = $('note-editor-modal');
       if (!modal) return;
       const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
       const readerView = $('reader-view');
       if (isFs) {
-        if (modal.parentElement !== readerView) { editorMountParent = modal.parentElement; readerView.appendChild(modal); }
+        if (modal.parentElement !== readerView) readerView.appendChild(modal);
         return;
       }
       if (modal.parentElement === readerView) {
@@ -3491,16 +3495,13 @@
         const p = n => String(n).padStart(2, '0');
         return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
       };
-      const escHtml = s => String(s ?? '')
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
       const body = books.map(b => `
         <section class="book">
-          <h2>${escHtml(b.title)}</h2>
+          <h2>${esc(b.title)}</h2>
           ${b.notes.map(n => `
             <div class="note">
-              <blockquote>${escHtml(n.quote)}</blockquote>
-              ${n.content ? `<div class="remark"><span class="label">Note:</span> ${escHtml(n.content)}</div>` : ''}
+              <blockquote>${esc(n.quote)}</blockquote>
+              ${n.content ? `<div class="remark"><span class="label">Note:</span> ${esc(n.content)}</div>` : ''}
               <div class="date">Date: ${fmtDate(n.createdAt)}</div>
             </div>`).join('')}
         </section>`).join('');
@@ -3553,6 +3554,8 @@
       a.href = URL.createObjectURL(new Blob([built.html], { type: 'text/html;charset=utf-8' }));
       a.download = `onereader-notes-${new Date().toISOString().slice(0, 10)}.html`;
       a.click();
+      // 下载已触发，blob URL 不再需要；立即回收避免驻留到页面卸载
+      setTimeout(() => URL.revokeObjectURL(a.href), 0);
       showToast(`已导出笔记（${built.bookCount} 本书）`);
     }
 
@@ -3950,6 +3953,9 @@
         const navFiles = [];
         const ncxFiles = [];
         const guideTocFiles = new Set();
+        // EPUB 内的路径大小写/写法可能与实际条目不一致，先精确取，取不到再按归一化路径匹配
+        const zipEntryByPath = p => zip.file(p) ||
+          zip.file(Object.keys(zip.files).find(k => normalizeResPath(k) === normalizeResPath(p)) || '');
 
         doc.querySelectorAll('manifest > item').forEach(it => {
           const id = it.getAttribute('id') || '';
@@ -4020,7 +4026,7 @@
 
         let tocEntries = [];
         for (const nf of navFiles) {
-          const zEntry = zip.file(nf) || zip.file( Object.keys(zip.files).find(k => normalizeResPath(k) === normalizeResPath(nf)) || '' );
+          const zEntry = zipEntryByPath(nf);
           if (!zEntry) continue;
           try {
             const raw = await zEntry.async('string');
@@ -4031,7 +4037,7 @@
 
         if (!tocEntries.length) {
           for (const cf of ncxFiles) {
-            const zEntry = zip.file(cf) || zip.file( Object.keys(zip.files).find(k => normalizeResPath(k) === normalizeResPath(cf)) || '' );
+            const zEntry = zipEntryByPath(cf);
             if (!zEntry) continue;
             try {
               const raw = await zEntry.async('string');
@@ -4044,7 +4050,7 @@
         // guide 里的 cover 文档通常只是包一张图（如 calibre 生成的 titlepage），
         // 读出它引用的第一张图片路径，作为封面的补充来源。
         for (const cf of guideCoverFiles) {
-          const zEntry = zip.file(cf) || zip.file(Object.keys(zip.files).find(k => normalizeResPath(k) === normalizeResPath(cf)) || '');
+          const zEntry = zipEntryByPath(cf);
           if (!zEntry) continue;
           try {
             const raw = await zEntry.async('string');
@@ -4132,12 +4138,6 @@
         });
         t = t.replace(/\b[0-9a-f]{40,}\b/gi, ' ');
         return t.replace(/\s+/g, ' ').trim();
-      };
-
-      const isUsableText = s => {
-        const t = cleanText(s);
-        if (!t) return false;
-        return t.length >= 1;
       };
 
       // 解析 EPUB 内置 CSS 与行内彩色样式（保留说话人专属颜色/字重，忽略普通黑灰正文色）
@@ -4390,7 +4390,7 @@
         };
 
         const emitTextBlock = (node, tag, rawT, skipBlocks) => {
-          if (!rawT || !isUsableText(rawT)) return false;
+          if (!rawT) return false;
           const t = cleanText(rawT);
           if (!t) return false;
 
@@ -4653,10 +4653,7 @@
           if (src === '' || src.startsWith('blob:')) { b.dead = true; marked++; }
         }
       });
-      if (marked) {
-        book.pages = undefined;
-        return false;
-      }
+      if (marked) book.pages = undefined;
       return false;
     }
 
@@ -4720,12 +4717,6 @@
         }
       }
 
-      for (let i = 0; i < pages.length; i++) {
-        const pg = pages[i];
-        if (pg && pg.some(x => x && x._bi === targetBi && !x.splitFrom)) {
-          return i;
-        }
-      }
       for (let i = 0; i < pages.length; i++) {
         const pg = pages[i];
         if (pg && pg.some(x => x && x._bi === targetBi)) {
@@ -5478,14 +5469,12 @@
         leftLeaf.style.position = 'static';
         leftLeaf.style.inset = 'auto';
         leftLeaf.style.height = 'auto';
-        leftLeaf.style.overflow = 'visible';
       } else {
         leftWrap.style.overflowY = 'hidden';
         leftWrap.style.overflowX = 'hidden';
         leftLeaf.style.position = 'absolute';
         leftLeaf.style.inset = '0';
         leftLeaf.style.height = '';
-        leftLeaf.style.overflow = 'hidden';
         leftWrap.scrollTop = 0;
       }
 
@@ -5523,7 +5512,7 @@
       const boldStyle = item.bold ? 'font-weight:600;' : '';
 
       const renderInner = it => {
-        if (Array.isArray(it.spans) && it.spans.length > 0 && !it.splitFrom) {
+        if (Array.isArray(it.spans) && it.spans.length > 0) {
           return it.spans.map(sp => {
             const st = `${sp.color ? `color:${esc(sp.color)};` : ''}${sp.bold ? 'font-weight:600;' : ''}`;
             return st ? `<span style="${st}">${esc(sp.text)}</span>` : esc(sp.text);
@@ -5599,6 +5588,19 @@
     }
 
     // ==================== 分页 ====================
+
+    // 块号 → 页码的映射缓存：每页取首个出现的块。
+    function cachePageIndexByBlock(book) {
+      const byBlock = new Map();
+      for (let pageIndex = 0; pageIndex < book.pages.length; pageIndex++) {
+        for (const item of book.pages[pageIndex]) {
+          if (item && typeof item._bi === 'number' && !byBlock.has(item._bi)) {
+            byBlock.set(item._bi, pageIndex);
+          }
+        }
+      }
+      pageIndexCache.set(book, { pages: book.pages, byBlock });
+    }
 
     // 用于持久分页缓存的轻量内容指纹。只纳入会影响分页断点的内容/样式；
     // 图片本身的 data URL 不参与哈希，只纳入尺寸与失效状态，避免反复扫描大型 Base64。
@@ -5793,7 +5795,6 @@
           type: 'p',
           text,
           spans,
-          splitFrom: false,
           // 被截断的前半段：其末行在原段落里是一整行（两端对齐撑满），
           // 单独渲染时却成了"段落末行"而按左对齐收缩，右侧留出近一个字的空位。
           // 标记后渲染时强制末行也两端对齐，与原段落排版保持一致。
@@ -5846,15 +5847,7 @@
         book.pages = cachedPages;
         book._paginationPartial = false;
         delete book._paginationPartialRange;
-        const byBlock = new Map();
-        for (let pageIndex = 0; pageIndex < book.pages.length; pageIndex++) {
-          for (const item of book.pages[pageIndex]) {
-            if (item && typeof item._bi === 'number' && !byBlock.has(item._bi)) {
-              byBlock.set(item._bi, pageIndex);
-            }
-          }
-        }
-        pageIndexCache.set(book, { pages: book.pages, byBlock });
+        cachePageIndexByBlock(book);
         measure.innerHTML = '';
         return paginationTasks.current(task);
       }
@@ -6150,8 +6143,7 @@
         if (!selectionClear || !paginationTasks.current(task)) return false;
       }
 
-      // 不合并连续的纯图片页：原分页器已按可用高度拆页，合并会重新制造超高页，
-      // 而页面容器 overflow:hidden，超出部分可能被静默裁切。
+      // 浅拷贝一份：双页模式下要往里插入空白对齐页，不能改到分页时生成的原数组。
       const merged = pages.map(pg => pg.slice());
 
       if (isDual) {
@@ -6170,15 +6162,7 @@
         delete book._paginationPartialRange;
       }
 
-      const byBlock = new Map();
-      for (let pageIndex = 0; pageIndex < book.pages.length; pageIndex++) {
-        for (const item of book.pages[pageIndex]) {
-          if (item && typeof item._bi === 'number' && !byBlock.has(item._bi)) {
-            byBlock.set(item._bi, pageIndex);
-          }
-        }
-      }
-      pageIndexCache.set(book, { pages: book.pages, byBlock });
+      cachePageIndexByBlock(book);
 
       // 完整分页只存紧凑断点；段落正文始终以 rawBlocks 为唯一数据源。
       // 空数组代表双页章节对齐产生的空白页。
@@ -6595,6 +6579,49 @@
 
       $('reader-fullscreen-toggle').onclick = toggleReaderFullscreen;
 
+      // ==================== 悬浮按钮感应区：靠近显示，但不拦截指针 ====================
+      // 四个感应区（返回书库/阅读选项/目录/沉浸全屏）原本靠 CSS :hover 触发按钮显示，
+      // 但那样感应区必须能接收指针事件，会盖住正文——从左上角、顶部正中、左侧中部
+      // 开始划选时鼠标落在感应区上，够不到文字。这里改为：
+      //   · 感应区 pointer-events:none，永远不拦截指针（正文划选不受影响）
+      //   · 用 mousemove 判断指针是否进入感应区矩形，进入则加 .is-hot 显示按钮
+      //   · 按钮显示后自身恢复 pointer-events，可正常点击
+      //   · 拖选期间（is-selecting）整组隐藏，不遮挡正在划出的选区
+      let readerSelecting = false;
+      const floatZones = Array.from(document.querySelectorAll('#book-stage .float-btn-zone'));
+      let hotZone = null;
+      const setHotZone = zone => {
+        if (hotZone === zone) return;
+        if (hotZone) hotZone.classList.remove('is-hot');
+        hotZone = zone;
+        if (zone) zone.classList.add('is-hot');
+      };
+      const zoneAtPoint = (x, y) => {
+        for (const zone of floatZones) {
+          const r = zone.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+            return zone;
+          }
+        }
+        return null;
+      };
+      let lastPointer = null;
+      document.addEventListener('mousemove', e => {
+        if ($('reader-view').classList.contains('hidden')) return;
+        lastPointer = { x: e.clientX, y: e.clientY };
+        if (readerSelecting) return;
+        // 指针直接落在已显示的按钮上时保持显示，避免移向按钮途中闪烁
+        const onBtn = e.target && e.target.closest && e.target.closest('.float-btn-zone .corner-float-btn');
+        setHotZone(onBtn ? onBtn.closest('.float-btn-zone') : zoneAtPoint(e.clientX, e.clientY));
+      }, { passive: true });
+      document.addEventListener('mouseleave', () => { lastPointer = null; setHotZone(null); });
+      // 转屏/窗口缩放后感应区位置会变，按最后已知指针位置重新判定
+      const refreshHotZone = () => {
+        if (!lastPointer || readerSelecting) return;
+        setHotZone(zoneAtPoint(lastPointer.x, lastPointer.y));
+      };
+      window.addEventListener('resize', refreshHotZone);
+
       let scrollProgressTimer = null;
       $('page-left-wrapper').addEventListener('scroll', () => {
         if (state.readerConfig.viewMode !== 'scroll' || !state.currentBook) return;
@@ -6639,17 +6666,31 @@
         showSelectionPopover(info.rect);
       };
 
-      // 鼠标按住拖选期间不弹出/不重定位弹窗，松开后再显示，避免弹窗跟着选区挡路
+      // 鼠标按住拖选期间不弹出/不重定位弹窗，松开后再显示，避免弹窗跟着选区挡路。
+      // readerSelecting 同时让四个悬浮按钮整组隐藏并放弃拦截指针，
+      // 否则拖选经过它们附近时按钮会压在刚划出的文字上。
       let pointerSelecting = false;
+      const setReaderSelecting = on => {
+        if (readerSelecting === on) return;
+        readerSelecting = on;
+        $('reader-view').classList.toggle('is-selecting', on);
+        if (on) setHotZone(null);
+      };
       document.addEventListener('mousedown', e => {
         const pop = $('selection-popover');
         if (pop.contains(e.target)) return;
-        if (e.button === 0) pointerSelecting = true;
+        // 点在悬浮按钮上不算开始拖选
+        if (e.target && e.target.closest && e.target.closest('.float-btn-zone .corner-float-btn')) return;
+        if (e.button === 0) {
+          pointerSelecting = true;
+          setReaderSelecting(true);
+        }
       }, true);
-      window.addEventListener('blur', () => { pointerSelecting = false; });
+      window.addEventListener('blur', () => { pointerSelecting = false; setReaderSelecting(false); });
 
       document.addEventListener('mouseup', e => {
         pointerSelecting = false;
+        setReaderSelecting(false);
         const pop = $('selection-popover');
         if (!pop.classList.contains('hidden') && pop.contains(e.target)) return;
         setTimeout(handleSelectionEnd, 10);
@@ -7353,6 +7394,26 @@
         touchStartY = e.touches[0].clientY;
         touchStartTime = Date.now();
       }, { passive: true });
+
+      // 触屏长按拖选：手指按住期间同样让悬浮按钮让位
+      let touchSelectTimer = null;
+      const clearTouchSelectTimer = () => {
+        if (touchSelectTimer) { clearTimeout(touchSelectTimer); touchSelectTimer = null; }
+      };
+      document.addEventListener('touchstart', e => {
+        if ($('reader-view').classList.contains('hidden')) return;
+        if (e.target && e.target.closest && e.target.closest('.float-btn-zone .corner-float-btn')) return;
+        clearTouchSelectTimer();
+        // 长按约 350ms 才判定为拖选开始，避免普通点击/滑动误触发
+        touchSelectTimer = setTimeout(() => {
+          touchSelectTimer = null;
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed && sel.toString().trim()) setReaderSelecting(true);
+        }, 350);
+      }, { passive: true });
+      const endTouchSelecting = () => { clearTouchSelectTimer(); setReaderSelecting(false); };
+      document.addEventListener('touchend', endTouchSelecting, { passive: true });
+      document.addEventListener('touchcancel', endTouchSelecting, { passive: true });
 
       $('reader-content-viewport').addEventListener('touchend', e => {
         if (touchStartedOnImage) { touchStartedOnImage = false; return; }
