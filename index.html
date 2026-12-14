@@ -6854,6 +6854,16 @@
         clearContinuation();
       };
 
+      // 桌面端：Enter 确认保存，Shift+Enter 换行；移动端保持原样（回车换行）
+      $('note-editor-content').addEventListener('keydown', e => {
+        if (e.key !== 'Enter' || !$('note-editor-modal') || $('note-editor-modal').classList.contains('hidden')) return;
+        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.isComposing || e.keyCode === 229) return; // 输入法组词中，交给输入法处理
+        if (isMobile()) return;
+        e.preventDefault();
+        saveEditedNote();
+      });
+
       $('note-editor-confirm').onclick = saveEditedNote;
       $('note-editor-cancel').onclick = closeNoteEditor;
       $('note-editor-delete').onclick = () => {
