@@ -148,6 +148,21 @@
     #image-lightbox-zoom-label { min-width: 58px; font-size: 12px; text-align: center; color: rgba(255,255,255,.82); }
     .image-lightbox-hint { position: absolute; z-index: 2; bottom: max(16px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); padding: 7px 12px; border-radius: 999px; background: rgba(0,0,0,.32); color: rgba(255,255,255,.72); font-size: 12px; white-space: nowrap; pointer-events: none; }
     @media (prefers-reduced-motion: reduce) { #image-lightbox-image { transition: none; } }
+    /* 云端弹窗（整个浮窗）：固定为标准高度，不滚动、不出现任何滚动条；极小屏等比缩小保证一屏完整。
+       缓存明细是浮在弹窗之上的下拉浮层：不改变弹窗高度，直接遮住下方内容，按书籍数量自然伸展，
+       最多延伸到「拉取私有仓书库」按钮上方，放不下时由浮层内部的书籍列表滚动（细滚动条只在列表内）。 */
+    #cloud-hub-modal { overflow: hidden; }
+    #cloud-hub-card { position: relative; max-height: none; overflow: hidden; scrollbar-width: none; -ms-overflow-style: none; transform-origin: 50% 50%; }
+    #cloud-hub-card::-webkit-scrollbar { display: none; width: 0; height: 0; }
+    #local-cache-panel:not(.hidden) { display: flex; flex-direction: column; }
+    #local-cache-list { flex: 1 1 auto; min-height: 0; scrollbar-width: thin; scrollbar-color: #d9d4cb transparent; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+    #local-cache-list::-webkit-scrollbar { width: 5px; }
+    #local-cache-list::-webkit-scrollbar-track { background: transparent; }
+    #local-cache-list::-webkit-scrollbar-thumb { background: #ddd8cf; border-radius: 999px; }
+    #local-cache-list::-webkit-scrollbar-thumb:hover { background: #c4beb2; }
+    /* 浮层内列表底部渐隐提示：还有更多书籍可向下滑动查看（避开右侧滚动条） */
+    #local-cache-panel::after { content: ''; position: absolute; left: 1px; right: 10px; bottom: 1px; height: 18px; border-radius: 0 0 14px 14px; background: linear-gradient(to bottom, rgba(252,252,251,0), rgba(252,252,251,0.96)); pointer-events: none; opacity: 0; transition: opacity .18s ease; }
+    #local-cache-panel.has-more::after { opacity: 1; }
   </style>
 </head>
 <body class="h-screen w-screen overflow-hidden flex flex-col">
@@ -313,37 +328,35 @@
   </div>
 
   <!-- ==================== 2. 云端弹窗 ==================== -->
-  <div id="cloud-hub-modal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-    <div class="bg-white rounded-3xl max-w-[470px] w-full p-6 shadow-2xl border border-neutral-100 flex flex-col max-h-[90vh] overflow-y-auto">
-      <div class="relative flex items-center justify-center pb-4 border-b border-neutral-100">
-        <h3 class="text-[19px] font-medium text-[#333]">云端私有仓与存储管理</h3>
+  <div id="cloud-hub-modal" class="hidden fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-3">
+    <div id="cloud-hub-card" class="bg-white rounded-3xl max-w-[470px] w-full p-5 shadow-2xl border border-neutral-100 flex flex-col overflow-hidden">
+      <div class="relative flex items-center justify-center pb-3 border-b border-neutral-100">
+        <h3 class="text-[18px] font-medium text-[#333]">云端私有仓与存储管理</h3>
         <button id="close-cloud-modal-btn" type="button" class="absolute right-0 p-1.5 text-neutral-500 hover:text-black rounded-full hover:bg-neutral-100 transition cursor-pointer">✕</button>
       </div>
 
       <!-- 本地缓存与容量管理 -->
-      <div class="py-4 border-b border-neutral-100 space-y-3">
-        <div class="flex items-center justify-between">
-          <span class="text-xs font-medium text-neutral-400 uppercase tracking-wider">手机/本地缓存空间</span>
-          <span id="local-storage-size" class="text-xs font-semibold text-neutral-700">计算中...</span>
-        </div>
-        <div class="flex items-center justify-between gap-3">
-          <button id="purge-all-cache-btn" type="button" class="flex-1 py-2 px-3 rounded-xl bg-neutral-100 hover:bg-red-50 text-neutral-700 hover:text-red-600 text-xs font-medium transition cursor-pointer border border-neutral-200">
-            🧹 清空本地图书文件 (防爆炸)
+      <div class="py-3 border-b border-neutral-100 space-y-2.5">
+        <div id="local-storage-row" class="flex items-center justify-between gap-2">
+          <span class="text-xs font-medium text-neutral-400 uppercase tracking-wider shrink-0">手机/本地缓存空间</span>
+          <button id="local-storage-size-btn" type="button" title="点击查看本地缓存书籍明细" aria-expanded="false" aria-controls="local-cache-panel" class="group inline-flex items-center gap-1 min-w-0 px-2 py-1 -mr-2 rounded-lg hover:bg-neutral-100 active:scale-[0.98] transition cursor-pointer">
+            <span id="local-storage-size" class="text-xs font-semibold text-neutral-700 underline decoration-neutral-300 decoration-dotted underline-offset-4 group-hover:decoration-neutral-500 truncate">计算中...</span>
+            <svg id="local-storage-chevron" class="w-3.5 h-3.5 shrink-0 text-neutral-400 transition-transform duration-200 group-hover:text-neutral-600" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>
           </button>
         </div>
         <div class="grid grid-cols-2 gap-2">
-          <button id="hub-import-local-btn" type="button" class="py-2 px-4 rounded-xl bg-[#484848] hover:bg-black text-white text-xs font-medium transition cursor-pointer">
+          <button id="hub-import-local-btn" type="button" class="py-1.5 px-4 rounded-xl bg-[#484848] hover:bg-black text-white text-xs font-medium transition cursor-pointer">
             📂 导入
           </button>
-          <button id="hub-import-cloud-btn" type="button" title="连接仓库后可用：在具体书架内导入并上传到对应文件夹" class="py-2 px-4 rounded-xl bg-[#484848] hover:bg-black text-white text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+          <button id="hub-import-cloud-btn" type="button" title="连接仓库后可用：在具体书架内导入并上传到对应文件夹" class="py-1.5 px-4 rounded-xl bg-[#484848] hover:bg-black text-white text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
             ☁️ 云导入
           </button>
         </div>
-        <p class="text-[11px] text-neutral-400 leading-tight">注：清空缓存仅删除手机内占空间的电子书大文件，保留云端记录和阅读进度，需阅读时可重新从私库拉取。</p>
+        <p class="text-[11px] text-neutral-400 leading-tight">注：删除缓存仅删除手机内占空间的电子书大文件，保留云端记录和阅读进度，需阅读时可重新从私库拉取；仅在本地存在的图书已锁定，不会删除。</p>
       </div>
 
       <!-- GitHub 配置 -->
-      <div class="pt-4 space-y-3.5 text-sm">
+      <div class="pt-3 space-y-2.5 text-sm">
         <div class="flex items-center justify-between">
           <span class="text-xs font-medium text-neutral-400 uppercase tracking-wider">GitHub 私有仓直连</span>
           <span id="cloud-conn-badge" class="text-xs px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-500">未连接</span>
@@ -351,24 +364,24 @@
 
         <div>
           <label class="block text-neutral-700 mb-1">GitHub 用户名 (Owner)</label>
-          <input id="gh-owner-input" type="text" value="" placeholder="GitHub 用户名" autocomplete="off" class="w-full h-10 px-3.5 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-neutral-700" />
+          <input id="gh-owner-input" type="text" value="" placeholder="GitHub 用户名" autocomplete="off" class="w-full h-9 px-3.5 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-neutral-700" />
         </div>
 
         <div class="grid grid-cols-3 gap-2.5">
           <div class="col-span-2">
             <label class="block text-neutral-700 mb-1">私有仓库名 (Repo)</label>
-            <input id="gh-repo-input" type="text" value="" placeholder="仓库名" autocomplete="off" class="w-full h-10 px-3.5 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-neutral-700" />
+            <input id="gh-repo-input" type="text" value="" placeholder="仓库名" autocomplete="off" class="w-full h-9 px-3.5 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-neutral-700" />
           </div>
           <div>
             <label class="block text-neutral-700 mb-1">分支 (Branch)</label>
-            <input id="gh-branch-input" type="text" value="" placeholder="main" autocomplete="off" class="w-full h-10 px-3 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-neutral-700" />
+            <input id="gh-branch-input" type="text" value="" placeholder="main" autocomplete="off" class="w-full h-9 px-3 rounded-xl border border-neutral-300 text-sm focus:outline-none focus:border-neutral-700" />
           </div>
         </div>
 
         <div>
           <label class="block text-neutral-700 mb-1">细粒度访问令牌 (Fine-grained Token)</label>
           <div class="relative">
-            <input id="gh-token-input" type="password" value="" placeholder="粘贴 Token 密钥" autocomplete="off" class="w-full h-10 pl-3.5 pr-14 rounded-xl border border-neutral-300 text-sm font-mono focus:outline-none focus:border-neutral-700" />
+            <input id="gh-token-input" type="password" value="" placeholder="粘贴 Token 密钥" autocomplete="off" class="w-full h-9 pl-3.5 pr-14 rounded-xl border border-neutral-300 text-sm font-mono focus:outline-none focus:border-neutral-700" />
             <button id="toggle-token-vis-btn" type="button" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-neutral-500 hover:text-black px-1.5 py-0.5 rounded cursor-pointer">显示</button>
           </div>
         </div>
@@ -380,19 +393,28 @@
           </div>
         </div>
 
-        <div class="pt-2 flex flex-col gap-2">
-          <button id="gh-connect-pull-btn" type="button" title="只读取云端，不上传任何内容" class="w-full py-2.5 rounded-2xl bg-[#3b3b3b] hover:bg-black text-white font-medium text-sm transition cursor-pointer">
+        <div class="pt-1 flex flex-col gap-2">
+          <button id="gh-connect-pull-btn" type="button" title="只读取云端，不上传任何内容" class="w-full py-2 rounded-2xl bg-[#3b3b3b] hover:bg-black text-white font-medium text-sm transition cursor-pointer">
             拉取私有仓书库
           </button>
           <div class="grid grid-cols-2 gap-2">
-            <button id="hub-sync-shelves-btn" type="button" title="按本地书架整理云端文件夹结构；只整理，不上传书籍" class="py-2 rounded-xl border border-neutral-300 hover:bg-neutral-100 text-neutral-700 text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
+            <button id="hub-sync-shelves-btn" type="button" title="按本地书架整理云端文件夹结构；只整理，不上传书籍" class="py-1.5 rounded-xl border border-neutral-300 hover:bg-neutral-100 text-neutral-700 text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed">
               🔄 同步书架
             </button>
-            <button id="gh-clear-config-btn" type="button" class="py-2 rounded-xl border border-red-200 hover:bg-red-50 text-red-600 text-xs font-medium transition cursor-pointer">
+            <button id="gh-clear-config-btn" type="button" class="py-1.5 rounded-xl border border-red-200 hover:bg-red-50 text-red-600 text-xs font-medium transition cursor-pointer">
               断开并清除本地密钥
             </button>
           </div>
         </div>
+      </div>
+
+      <!-- 本地缓存书籍明细下拉浮层：点「已用 …」展开，浮在弹窗之上、不改变弹窗高度；只清理本地缓存文件，不改书架归属，也不触碰云端 -->
+      <div id="local-cache-panel" class="hidden absolute z-30 left-5 right-5 rounded-2xl border border-neutral-200 bg-white shadow-[0_12px_32px_rgba(0,0,0,0.18)] px-3 overflow-hidden">
+        <div class="shrink-0 flex items-center justify-between gap-2 py-2 border-b border-neutral-100 text-[11px] text-neutral-400">
+          <span class="shrink-0">缓存书籍明细</span>
+          <span id="local-cache-summary" class="min-w-0 truncate text-right"></span>
+        </div>
+        <div id="local-cache-list" class="overflow-y-auto overscroll-contain pr-0.5"></div>
       </div>
     </div>
   </div>
@@ -1144,35 +1166,227 @@
       showToast(`已导入并启用「${displayName}」`);
     }
 
+    // ==================== 本地缓存明细（「已用 … MB (… 本已离线)」的专属视图） ====================
+    // 只统计/清理手机内占空间的电子书大文件（fileBytes）。书架归属、云端记录、阅读进度一概不碰。
+    // 已上传到云端的书可逐本删缓存（删后变回云端占位书，需阅读时可重新拉取）；
+    // 仅在本地存在、从未上云的书是唯一副本，标记「本地」且删除无效（保留缓存，避免丢书）。
+    function isCacheDeletable(book) {
+      return Boolean(book && book.fileBytes && (book.cloudPath || book.cloudSha));
+    }
+
+    function formatCacheSize(bytes) {
+      const n = Number(bytes) || 0;
+      if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+      return `${Math.max(0, Math.round(n / 1024))} KB`;
+    }
+
+    // 占空间的大文件在前，同量级按最近阅读/导入排序
+    function sortedCacheBooks() {
+      return state.books
+        .filter(b => b && b.fileBytes && (b.fileBytes.byteLength || 0) > 0)
+        .sort((a, b) => (b.fileBytes.byteLength || 0) - (a.fileBytes.byteLength || 0) ||
+          ((b.lastReadAt || 0) - (a.lastReadAt || 0)) || ((b.addedAt || 0) - (a.addedAt || 0)));
+    }
+
+    function isCachePanelOpen() {
+      const panel = $('local-cache-panel');
+      return Boolean(panel && !panel.classList.contains('hidden'));
+    }
+
+    function renderLocalCachePanel() {
+      const list = $('local-cache-list');
+      const summary = $('local-cache-summary');
+      if (!list || !summary) return;
+      const books = sortedCacheBooks();
+      const deletable = books.filter(isCacheDeletable);
+      const deletableBytes = deletable.reduce((sum, b) => sum + (b.fileBytes.byteLength || 0), 0);
+      summary.textContent = books.length
+        ? `共 ${books.length} 本 · 可清理 ${deletable.length} 本${deletable.length ? ` (${formatCacheSize(deletableBytes)})` : ''}`
+        : '';
+      list.innerHTML = '';
+
+      if (!books.length) {
+        const empty = document.createElement('div');
+        empty.className = 'py-7 text-center text-xs text-neutral-400';
+        empty.textContent = '当前没有占用本地空间的缓存书籍';
+        list.appendChild(empty);
+        positionLocalCachePanel();
+        return;
+      }
+
+      books.forEach(book => {
+        const canDelete = isCacheDeletable(book);
+        const bytes = book.fileBytes.byteLength || 0;
+        const row = document.createElement('div');
+        row.className = 'flex items-center gap-2.5 py-2.5 pr-1 border-b border-neutral-100 last:border-b-0';
+        row.dataset.cacheBookId = book.id;
+        row.dataset.cacheDeletable = canDelete ? '1' : '0';
+
+        const info = document.createElement('div');
+        info.className = 'flex-1 min-w-0 flex items-center gap-2';
+        if (!canDelete) {
+          const tag = document.createElement('span');
+          tag.className = 'shrink-0 px-1.5 py-[1px] rounded-full border border-[#e05252] text-[#e05252] text-[11px] leading-[1.45] font-medium';
+          tag.title = '仅在本地存在、尚未上传云端：这是唯一副本，删除缓存会丢书，已锁定';
+          tag.textContent = '本地';
+          info.appendChild(tag);
+        }
+        const title = document.createElement('span');
+        title.className = 'min-w-0 truncate text-[13.5px] text-[#2f2f2f]';
+        title.textContent = book.title || book.fileName || '未命名图书';
+        title.title = book.title || book.fileName || '';
+        info.appendChild(title);
+        row.appendChild(info);
+
+        const size = document.createElement('span');
+        size.className = 'shrink-0 text-[12.5px] tabular-nums text-neutral-500';
+        size.textContent = formatCacheSize(bytes);
+        row.appendChild(size);
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'cache-delete-btn shrink-0 w-6 h-6 flex items-center justify-center rounded-full transition';
+        del.innerHTML = '<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+        if (canDelete) {
+          del.classList.add('text-neutral-500', 'hover:text-red-600', 'hover:bg-red-50', 'cursor-pointer');
+          del.title = '删除本书的本地缓存文件（保留书架、云端记录与阅读进度）';
+          del.setAttribute('aria-label', `删除《${book.title || book.fileName || ''}》的本地缓存`);
+          del.onclick = () => removeLocalCacheForBook(book.id);
+        } else {
+          del.disabled = true;
+          del.classList.add('text-neutral-300', 'cursor-not-allowed');
+          del.title = '本地图书：仅在本地存在，删除缓存会丢失原文件，已锁定不可删除';
+          del.setAttribute('aria-label', `《${book.title || book.fileName || ''}》为仅本地图书，缓存已锁定`);
+        }
+        row.appendChild(del);
+        list.appendChild(row);
+      });
+      positionLocalCachePanel();
+    }
+
+    // 云端弹窗「一屏完整显示」适配（与缓存下拉无关）：
+    // 整个浮窗固定按标准高度显示、不滚动、不出现滚动条；仅在极小屏（如 320×568、横屏矮窗口）
+    // 连收起态都放不下时，才对卡片整体等比缩小到刚好一屏放下。缓存下拉浮层不参与卡片高度计算。
+    function fitCloudHubModal() {
+      const modal = $('cloud-hub-modal');
+      const card = $('cloud-hub-card');
+      if (!modal || !card) return;
+      if (modal.classList.contains('hidden')) return;
+
+      // 先复位，再测量自然尺寸
+      card.style.transform = '';
+      card.style.margin = '';
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const availW = Math.max(200, vw - 24);
+      const availH = Math.max(200, vh - 24);
+      const natW = card.offsetWidth;
+      const natH = card.scrollHeight;
+      const scale = Math.min(1, availW / natW, availH / natH);
+      if (scale < 0.999) {
+        card.style.transform = `scale(${scale})`;
+        // 缩放后布局盒仍占原尺寸，用负外边距把它收回，避免撑出滚动区域
+        card.style.margin = `${-(natH * (1 - scale)) / 2}px ${-(natW * (1 - scale)) / 2}px`;
+      }
+      // 浮层挂在卡片内，缩放后重新按锚点定位
+      if (isCachePanelOpen()) positionLocalCachePanel();
+    }
+
+    // 缓存下拉浮层定位：浮在弹窗之上（不改变弹窗高度），从「已用 …」下方开始，
+    // 按缓存书籍数量自然伸展，最远只延伸到「拉取私有仓书库」按钮上方；放不下时由浮层内的列表滚动查看。
+    function positionLocalCachePanel() {
+      const panel = $('local-cache-panel');
+      const card = $('cloud-hub-card');
+      const anchor = $('local-storage-row');
+      const pull = $('gh-connect-pull-btn');
+      const list = $('local-cache-list');
+      if (!panel || !card || !anchor || !pull || !list || !isCachePanelOpen()) return;
+      // 卡片可能被等比缩小，getBoundingClientRect 是视觉尺寸；换算回卡片内的布局像素
+      const cardRect = card.getBoundingClientRect();
+      const scale = (card.offsetWidth && cardRect.width) ? cardRect.width / card.offsetWidth : 1;
+      const anchorRect = anchor.getBoundingClientRect();
+      const pullRect = pull.getBoundingClientRect();
+      const top = Math.max(0, (anchorRect.bottom - cardRect.top) / scale + 6);
+      const maxBottom = (pullRect.top - cardRect.top) / scale - 8;
+      const maxH = Math.max(60, maxBottom - top);
+      panel.style.top = `${top}px`;
+      panel.style.maxHeight = `${maxH}px`;
+      updateLocalCacheMoreHint();
+    }
+
+    // 浮层内列表底部渐隐：仅当还有内容可向下滑动时显示
+    function updateLocalCacheMoreHint() {
+      const panel = $('local-cache-panel');
+      const list = $('local-cache-list');
+      if (!panel || !list) return;
+      const more = isCachePanelOpen() && (list.scrollHeight - list.scrollTop - list.clientHeight > 4);
+      panel.classList.toggle('has-more', more);
+    }
+
+    // 同步进度框显示/隐藏时，弹窗内容高度会变化：显示时先收起缓存明细并重新适配一屏
+    function setSyncProgressVisible(visible) {
+      const box = $('sync-progress-box');
+      if (!box) return;
+      box.classList.toggle('hidden', !visible);
+      if ($('cloud-hub-modal') && !$('cloud-hub-modal').classList.contains('hidden')) fitCloudHubModal();
+    }
+
     function updateStorageUsageDisplay() {
       let totalBytes = 0;
       let cachedCount = 0;
       state.books.forEach(b => {
-        if (b.fileBytes) {
+        if (b && b.fileBytes) {
           totalBytes += (b.fileBytes.byteLength || 0);
           cachedCount++;
         }
       });
       const mb = (totalBytes / (1024 * 1024)).toFixed(1);
       $('local-storage-size').textContent = `已用 ${mb} MB (${cachedCount} 本已离线)`;
+      // 面板展开时同步刷新明细；收起时只更新顶部数字，零额外开销
+      if (isCachePanelOpen()) renderLocalCachePanel();
     }
 
-    async function purgeAllLocalCache() {
-      let freed = 0;
-      const changed = [];
-      for (const b of state.books) {
-        if (b.fileBytes && (b.cloudPath || b.cloudSha)) {
-          b.fileBytes = null;
-          b.rawBlocks = null;
-          b.isCloudOnly = true;
-          changed.push(b);
-          freed++;
-        }
+    function setLocalCachePanelOpen(open) {
+      const panel = $('local-cache-panel');
+      const btn = $('local-storage-size-btn');
+      const chevron = $('local-storage-chevron');
+      if (!panel || !btn) return;
+      panel.classList.toggle('hidden', !open);
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (chevron) chevron.classList.toggle('rotate-180', open);
+      if (open) {
+        renderLocalCachePanel();
+        // 每次展开从顶部开始看
+        const list = $('local-cache-list');
+        if (list) list.scrollTop = 0;
+        positionLocalCachePanel();
+      } else {
+        updateLocalCacheMoreHint();
       }
-      if (changed.length) await saveBooksBatchDB(changed);
-      renderLibrary();
+    }
+
+    // 窗口尺寸变化（桌面缩放 / 手机横竖屏切换）时重新适配弹窗
+    window.addEventListener('resize', () => {
+      if ($('cloud-hub-modal') && !$('cloud-hub-modal').classList.contains('hidden')) fitCloudHubModal();
+    });
+
+    // 删除单本书的本地缓存：只清 fileBytes 大文件；保留 rawBlocks（已解析的正文/图片，供当前会话继续阅读）、
+    // 阅读进度、书签、笔记、书架归属与云端记录。单本删除即时生效，不需要二次确认。
+    async function removeLocalCacheForBook(bookId) {
+      const b = state.books.find(x => x.id === bookId);
+      if (!b || !b.fileBytes) return;
+      if (!isCacheDeletable(b)) {
+        showToast(`《${b.title}》仅在本地存在，已锁定，删除缓存无效`);
+        return;
+      }
+      // 只清本地缓存大文件与解析副本，保留云端记录/书架/进度；之后再读会按云端占位书重新拉取
+      b.fileBytes = null;
+      if (b !== state.currentBook) b.rawBlocks = null;
+      b.isCloudOnly = true;
+      await saveBookDB(b);
       updateStorageUsageDisplay();
-      showToast(`已释放 ${freed} 本书的手机空间，云端记录已保留`);
+      renderLibrary();
+      showToast(`已删除《${b.title}》的本地缓存`);
     }
 
     // ==================== 全屏沉浸切换 ====================
@@ -1738,7 +1952,7 @@
       const progBox = $('sync-progress-box');
       const progTxt = $('sync-progress-text');
       const progBar = $('sync-progress-bar');
-      progBox.classList.remove('hidden');
+      setSyncProgressVisible(true);
       progTxt.textContent = '正在连接私有仓库...';
       progBar.style.width = '20%';
 
@@ -1925,7 +2139,7 @@
       const progBar = $('sync-progress-bar');
 
       btn.disabled = true;
-      progBox.classList.remove('hidden');
+      setSyncProgressVisible(true);
       progTxt.textContent = '正在读取云端目录树...';
       progBar.style.width = '25%';
 
@@ -5349,7 +5563,11 @@
       if (book.isCloudOnly && book.cloudPath) {
         const { owner, repo, branch, token } = state.github;
         if (!owner || !repo || !token) {
+          setLocalCachePanelOpen(false);
+          updateStorageUsageDisplay();
+          updateCloudIndicator();
           $('cloud-hub-modal').classList.remove('hidden');
+          fitCloudHubModal();
           return showToast('请配置 GitHub Token 以拉取书籍内容');
         }
         showToast(`正在下载《${book.title}》...`);
@@ -7038,11 +7256,28 @@
         $('gh-repo-input').value = state.github.repo || '';
         $('gh-branch-input').value = state.github.branch || '';
         $('gh-token-input').value = state.github.token || '';
+        setLocalCachePanelOpen(false);
         updateStorageUsageDisplay();
         updateCloudIndicator();
         $('cloud-hub-modal').classList.remove('hidden');
+        fitCloudHubModal();
       };
-      $('close-cloud-modal-btn').onclick = () => $('cloud-hub-modal').classList.add('hidden');
+      $('local-storage-size-btn').onclick = () => setLocalCachePanelOpen(!isCachePanelOpen());
+      $('close-cloud-modal-btn').onclick = () => { setLocalCachePanelOpen(false); $('cloud-hub-modal').classList.add('hidden'); };
+      $('local-cache-list').addEventListener('scroll', updateLocalCacheMoreHint, { passive: true });
+      // 点下拉浮层以外的区域（含被遮住的按钮、弹窗外遮罩）即收起下拉
+      document.addEventListener('pointerdown', e => {
+        if (!isCachePanelOpen()) return;
+        const t = e.target;
+        if (t && t.closest && (t.closest('#local-cache-panel') || t.closest('#local-storage-size-btn'))) return;
+        setLocalCachePanelOpen(false);
+      }, true);
+      // 点弹窗外遮罩：收起下拉并关闭弹窗
+      $('cloud-hub-modal').addEventListener('click', e => {
+        if (e.target !== e.currentTarget) return;
+        setLocalCachePanelOpen(false);
+        $('cloud-hub-modal').classList.add('hidden');
+      });
       $('toggle-token-vis-btn').onclick = e => {
         const inp = $('gh-token-input');
         const isPwd = inp.type === 'password';
@@ -7058,8 +7293,6 @@
         savePrefs(); updateCloudIndicator();
         showToast('已清除本地 GitHub 密钥');
       };
-      $('purge-all-cache-btn').onclick = purgeAllLocalCache;
-
       $('hub-import-local-btn').onclick = () => {
         $('cloud-hub-modal').classList.add('hidden');
         pendingUploadToCloud = false;
