@@ -764,6 +764,7 @@
         map[book.id] = {
           lastPageIndex: book.lastPageIndex || 0,
           lastBlockIndex: typeof book.lastBlockIndex === 'number' ? book.lastBlockIndex : undefined,
+          lastBlockOffset: typeof book.lastBlockOffset === 'number' ? book.lastBlockOffset : undefined,
           progressPercent: book.progressPercent || 0,
           hasBeenRead: Boolean(book.hasBeenRead),
           lastReadAt: book.lastReadAt || 0,
@@ -781,6 +782,7 @@
           if (p) {
             b.lastPageIndex = p.lastPageIndex ?? b.lastPageIndex ?? 0;
             if (typeof p.lastBlockIndex === 'number') b.lastBlockIndex = p.lastBlockIndex;
+            if (typeof p.lastBlockOffset === 'number') b.lastBlockOffset = p.lastBlockOffset;
             b.progressPercent = p.progressPercent ?? b.progressPercent ?? 0;
             b.hasBeenRead = Boolean(p.hasBeenRead || b.hasBeenRead);
             if (p.lastReadAt && p.lastReadAt > (b.lastReadAt || 0)) b.lastReadAt = p.lastReadAt;
@@ -1453,12 +1455,12 @@
       if (state.currentBook) {
         setTimeout(async () => {
           const book = state.currentBook;
-          const anchor = getCurrentReadingBlockIndex();
+          const anchor = getReadingAnchor();
           applyLayoutStyles();
           const completed = await repaginate();
           if (!completed || state.currentBook !== book) return;
-          if (anchor >= 0 && state.readerConfig.viewMode !== 'scroll') {
-            state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchor));
+          if (anchor && state.readerConfig.viewMode !== 'scroll') {
+            restoreReadingAnchor(anchor);
           }
           renderReaderPages({ skipDbSave: true });
         }, 120);
@@ -1513,12 +1515,12 @@
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(async () => {
         const book = state.currentBook;
-        const anchor = getCurrentReadingBlockIndex();
+        const anchor = getReadingAnchor();
         applyLayoutStyles();
         const completed = await repaginate();
         if (!completed || state.currentBook !== book) return;
-        if (anchor >= 0 && state.readerConfig.viewMode !== 'scroll') {
-          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchor));
+        if (anchor && state.readerConfig.viewMode !== 'scroll') {
+          restoreReadingAnchor(anchor);
         }
         renderReaderPages({ skipDbSave: true });
       }, 200);
@@ -4998,6 +5000,33 @@
       return book.lastBlockIndex || 0;
     }
 
+    // 阅读定位锚点：用「原文块索引 _bi + 块内字符偏移 _start」描述当前位置（与排版无关）。
+    // 正常翻页时 book.lastBlockIndex/lastBlockOffset 跟着当前页页首更新（见 renderReaderPages）；
+    // 重排后会用 restoreReadingAnchor 把「切换前读到的锚点」钉住（pendingReadingAnchor），
+    // 这样连续多次切换不会因为页首前移而越退越远。
+    let pendingReadingAnchor = null;
+    function getReadingAnchor() {
+      const book = state.currentBook;
+      if (!book) return null;
+      ensureBlockIndices(book);
+      if (state.readerConfig.viewMode === 'scroll') {
+        const bi = getCurrentReadingBlockIndex();
+        return { bi: Math.max(0, Number(bi) || 0), offset: 0 };
+      }
+      return { bi: Math.max(0, Number(book.lastBlockIndex) || 0), offset: Math.max(0, Number(book.lastBlockOffset) || 0) };
+    }
+
+    // 重排后按内容锚点找回当前页：在新分页里找到「包含锚点字符」的那一页。
+    // 不拼分页、不改分页算法 —— 显示的始终是按当前尺寸整本重排的新分页。
+    function restoreReadingAnchor(anchor) {
+      const book = state.currentBook;
+      if (!book || !anchor || !book.pages || !book.pages.length) return false;
+      if (state.readerConfig.viewMode === 'scroll') return true;
+      state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchor.bi, anchor.offset));
+      pendingReadingAnchor = anchor;
+      return true;
+    }
+
     function getChapterNameForBlock(book, blockIndex) {
       if (!book) return '';
       const toc = buildToc(book);
@@ -5619,7 +5648,8 @@
             return;
           }
         } else if (hasReliableBlockAnchor) {
-          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchorBlock));
+          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchorBlock, book.lastBlockOffset || 0));
+          pendingReadingAnchor = { bi: anchorBlock, offset: Math.max(0, Number(book.lastBlockOffset) || 0) };
         } else {
           state.currentPageIndex = alignPageForMode(book.lastPageIndex || 0);
         }
@@ -5776,38 +5806,6 @@
       saveProgressTimer = setTimeout(() => {
         saveBookDB(book);
       }, 2500);
-    }
-
-    function getAnchorBlock(book) {
-      if (!book) return null;
-      const bi = getCurrentReadingBlockIndex();
-      if (bi >= 0 && book.rawBlocks && book.rawBlocks[bi]) {
-        return book.rawBlocks[bi];
-      }
-      if (!book.pages || !book.pages.length) return null;
-      const pg = book.pages[state.currentPageIndex] || [];
-      return pg.find(b => b && (b.text || b.src)) || pg[0] || null;
-    }
-
-    function restorePageIndexByAnchor(book, anchor) {
-      if (!book || !anchor || !book.pages || !book.pages.length) return;
-      if (typeof anchor._bi === 'number') {
-        state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchor._bi));
-        return;
-      }
-      const pages = book.pages;
-      const targetText = anchor.text ? String(anchor.text).slice(0, 24) : '';
-      for (let i = 0; i < pages.length; i++) {
-        const hit = pages[i].some(b =>
-          b === anchor ||
-          (b.type === anchor.type && targetText && String(b.text || '').startsWith(targetText)) ||
-          (anchor.type === 'img' && b.type === 'img' && b.src === anchor.src)
-        );
-        if (hit) {
-          state.currentPageIndex = alignPageForMode(i);
-          return;
-        }
-      }
     }
 
     // ==================== 分页 ====================
@@ -6413,10 +6411,10 @@
       paginationTasks.debounce(async () => {
         const book = state.currentBook;
         if (!book) return;
-        const anchor = getAnchorBlock(book);
+        const anchor = getReadingAnchor();
         const completed = await repaginate();
         if (!completed || state.currentBook !== book) return;
-        restorePageIndexByAnchor(book, anchor);
+        restoreReadingAnchor(anchor);
         renderReaderPages({ skipDbSave: true });
       });
     }
@@ -6455,14 +6453,21 @@
       if (mode !== 'scroll') {
         const curPg = (book.pages && book.pages[state.currentPageIndex]) || [];
         const firstBlk = curPg.find(b => b && typeof b._bi === 'number');
-        if (firstBlk) book.lastBlockIndex = firstBlk._bi;
+        if (firstBlk) {
+          book.lastBlockIndex = firstBlk._bi;
+          book.lastBlockOffset = Math.max(0, Number(firstBlk._start) || 0);
+        }
+        // 重排后的这一次渲染：沿用切换前钉住的内容锚点，不随新页页首前移
+        if (pendingReadingAnchor) {
+          book.lastBlockIndex = pendingReadingAnchor.bi;
+          book.lastBlockOffset = pendingReadingAnchor.offset;
+          pendingReadingAnchor = null;
+        }
       }
 
       updatePageNumbers(mode, total);
-      const stepSpan = mode === 'dual' ? 2 : 1;
-      book.progressPercent = book._paginationPartial
-        ? Math.min(100, Math.max(0.05, ((Math.max(0, Number(book.lastBlockIndex) || 0) + 1) / Math.max(1, (book.rawBlocks || []).length)) * 100))
-        : Math.min(100, Math.max(0.05, (Math.min(total, state.currentPageIndex + stepSpan) / total) * 100));
+      // 阅读进度按「原文块位置 / 总块数」计算，不随排版（全屏、字号…）变化而跳动。
+      book.progressPercent = Math.min(100, Math.max(0.05, ((Math.max(0, Number(book.lastBlockIndex) || 0) + 1) / Math.max(1, (book.rawBlocks || []).length)) * 100));
       if (opts && opts.skipDbSave) {
         saveQuickProgress(book);
       } else {
@@ -6803,10 +6808,10 @@
           requestAnimationFrame(async () => {
             const book = state.currentBook;
             if (!book) return;
-            const anchor = getAnchorBlock(book);
+            const anchor = getReadingAnchor();
             const completed = await repaginate();
             if (!completed || state.currentBook !== book) return;
-            restorePageIndexByAnchor(book, anchor);
+            restoreReadingAnchor(anchor);
             renderReaderPages({ skipDbSave: true });
           });
         };
@@ -7527,14 +7532,19 @@
       document.querySelectorAll('.view-mode-btn').forEach(b => {
         b.onclick = async () => {
           const book = state.currentBook;
-          const anchorBi = book ? getCurrentReadingBlockIndex() : -1;
+          const anchor = book ? getReadingAnchor() : null;
           state.readerConfig.viewMode = b.dataset.mode;
           savePrefs();
           applyLayoutStyles();
           const completed = await repaginate();
           if (!completed || (book && state.currentBook !== book)) return;
-          if (book && anchorBi >= 0) {
-            await jumpToBookLocation({ blockIndex: anchorBi });
+          if (book && anchor) {
+            if (state.readerConfig.viewMode === 'scroll') {
+              await jumpToBookLocation({ blockIndex: anchor.bi });
+            } else {
+              restoreReadingAnchor(anchor);
+              renderReaderPages({ skipDbSave: true });
+            }
           } else {
             await renderReaderPages();
           }
@@ -7573,10 +7583,10 @@
         requestAnimationFrame(async () => {
           const book = state.currentBook;
           if (!book) return;
-          const anchor = getAnchorBlock(book);
+          const anchor = getReadingAnchor();
           const completed = await repaginate();
           if (!completed || state.currentBook !== book) return;
-          restorePageIndexByAnchor(book, anchor);
+          restoreReadingAnchor(anchor);
           renderReaderPages({ skipDbSave: true });
         });
       };
