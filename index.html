@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- OneReader Optimized Build: 2026-12-19 16:14 CET -->
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -163,6 +164,7 @@
     /* 浮层内列表底部渐隐提示：还有更多书籍可向下滑动查看（避开右侧滚动条） */
     #local-cache-panel::after { content: ''; position: absolute; left: 1px; right: 10px; bottom: 1px; height: 18px; border-radius: 0 0 14px 14px; background: linear-gradient(to bottom, rgba(252,252,251,0), rgba(252,252,251,0.96)); pointer-events: none; opacity: 0; transition: opacity .18s ease; }
     #local-cache-panel.has-more::after { opacity: 1; }
+    #page-measure-box { contain: layout style; }
   </style>
 </head>
 <body class="h-screen w-screen overflow-hidden flex flex-col">
@@ -931,13 +933,68 @@
 
     function openDB() { return openDatabase('books', DB_NAME, 'books', ['bookLayouts'], 2); }
 
-    async function loadBookLayoutDB(bookId) {
+    const MAX_CACHED_LAYOUTS_PER_BOOK = 6;
+    const MAX_MEMORY_LAYOUT_BOOKS = 3;
+    const memoryLayoutCache = new Map(); // bookId -> Map<layoutKey, compactPages>
+
+    function normalizeStoredLayouts(record) {
+      if (!record) return [];
+      if (Array.isArray(record.layouts)) {
+        return record.layouts.filter(x => x && x.version === 2 && x.key && Array.isArray(x.pages) && x.pages.length > 0);
+      }
+      if (record.layout && record.layout.version === 2 && record.layout.key && Array.isArray(record.layout.pages) && record.layout.pages.length > 0) {
+        return [{ ...record.layout, updatedAt: record.layout.updatedAt || Date.now() }];
+      }
+      return [];
+    }
+
+    function touchMemoryLayout(bookId, layoutKey, pages) {
+      const id = String(bookId || '');
+      if (!id || !layoutKey || !Array.isArray(pages)) return;
+      let memMap = memoryLayoutCache.get(id);
+      if (memMap) {
+        memoryLayoutCache.delete(id);
+      } else {
+        memMap = new Map();
+      }
+      memoryLayoutCache.set(id, memMap);
+      memMap.delete(layoutKey);
+      memMap.set(layoutKey, pages);
+      while (memMap.size > MAX_CACHED_LAYOUTS_PER_BOOK) {
+        memMap.delete(memMap.keys().next().value);
+      }
+      while (memoryLayoutCache.size > MAX_MEMORY_LAYOUT_BOOKS) {
+        memoryLayoutCache.delete(memoryLayoutCache.keys().next().value);
+      }
+    }
+
+    async function loadBookLayoutDB(bookId, layoutKey) {
+      const id = String(bookId || '');
+      if (!id) return null;
+      if (layoutKey) {
+        const memMap = memoryLayoutCache.get(id);
+        if (memMap && memMap.has(layoutKey)) {
+          const pages = memMap.get(layoutKey);
+          touchMemoryLayout(id, layoutKey, pages);
+          return { version: 2, key: layoutKey, pages, fromMemory: true };
+        }
+      }
       const db = await openDB();
       if (!db || !db.objectStoreNames.contains('bookLayouts')) return null;
       return new Promise(resolve => {
         try {
-          const req = db.transaction('bookLayouts', 'readonly').objectStore('bookLayouts').get(String(bookId));
-          req.onsuccess = () => resolve(req.result && req.result.layout ? req.result.layout : null);
+          const req = db.transaction('bookLayouts', 'readonly').objectStore('bookLayouts').get(id);
+          req.onsuccess = () => {
+            const list = normalizeStoredLayouts(req.result);
+            if (!list.length) return resolve(null);
+            list.forEach(entry => touchMemoryLayout(id, entry.key, entry.pages));
+            if (layoutKey) {
+              const hit = list.find(entry => entry.key === layoutKey) || null;
+              if (hit) touchMemoryLayout(id, hit.key, hit.pages);
+              return resolve(hit);
+            }
+            resolve(list[0]);
+          };
           req.onerror = () => resolve(null);
         } catch (error) {
           resolve(null);
@@ -946,12 +1003,24 @@
     }
 
     async function saveBookLayoutDB(bookId, layout) {
+      const id = String(bookId || '');
+      if (!id || !layout || !layout.key || !Array.isArray(layout.pages) || !layout.pages.length) return false;
+      touchMemoryLayout(id, layout.key, layout.pages);
       const db = await openDB();
-      if (!db || !db.objectStoreNames.contains('bookLayouts') || !bookId || !layout) return false;
+      if (!db || !db.objectStoreNames.contains('bookLayouts')) return false;
       return new Promise(resolve => {
         try {
           const tx = db.transaction('bookLayouts', 'readwrite');
-          tx.objectStore('bookLayouts').put({ id: String(bookId), layout });
+          const store = tx.objectStore('bookLayouts');
+          const getReq = store.get(id);
+          getReq.onsuccess = () => {
+            const prev = normalizeStoredLayouts(getReq.result).filter(x => x.key !== layout.key);
+            const next = [
+              { version: 2, key: layout.key, pages: layout.pages, updatedAt: Date.now() },
+              ...prev
+            ].slice(0, MAX_CACHED_LAYOUTS_PER_BOOK);
+            store.put({ id, layouts: next });
+          };
           tx.oncomplete = () => resolve(true);
           tx.onerror = tx.onabort = () => resolve(false);
         } catch (error) {
@@ -989,6 +1058,7 @@
     }
 
     async function deleteBookDB(id) {
+      memoryLayoutCache.delete(String(id));
       const db = await openDB();
       if (db) {
         const stores = db.objectStoreNames.contains('bookLayouts') ? ['books', 'bookLayouts'] : ['books'];
@@ -1418,23 +1488,92 @@
       }
     }
 
+    let relayoutTimer = null;
+    let lastLayoutSig = '';
+    let lastLayoutBookId = '';
+
+    function isReaderVisible() {
+      const rv = $('reader-view');
+      return Boolean(state.currentBook && rv && !rv.classList.contains('hidden'));
+    }
+
+    function getCurrentViewportLayoutSig() {
+      const pageLeft = $('page-left');
+      if (!pageLeft) return '';
+      const cs = getComputedStyle(pageLeft);
+      const availW = Math.max(0, pageLeft.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+      const availH = Math.max(0, pageLeft.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+      if (availW < 100 || availH < 100) return '';
+      const c = state.readerConfig;
+      return `${Math.round(availW)}x${Math.round(availH)}|${c.viewMode}|${c.fontSize}|${c.margin}|${c.letterSpacing}|${c.paraSpacing}|${c.fontFamily}`;
+    }
+
+    function cancelScheduledRelayout() {
+      if (relayoutTimer) {
+        clearTimeout(relayoutTimer);
+        relayoutTimer = null;
+      }
+      if (resizeTimer) {
+        clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
+    }
+
+    function scheduleRelayout(delayMs = 180) {
+      if (!isReaderVisible()) return;
+      if (state.readerConfig.viewMode === 'scroll') return;
+      cancelScheduledRelayout();
+      relayoutTimer = setTimeout(async () => {
+        relayoutTimer = null;
+        if (!isReaderVisible()) return;
+        if (state.readerConfig.viewMode === 'scroll') return;
+        const book = state.currentBook;
+        const sig = getCurrentViewportLayoutSig();
+        if (!sig) return;
+        if (book.id === lastLayoutBookId && sig === lastLayoutSig && book.pages && book.pages.length) return;
+        const anchor = getReadingAnchor();
+        const openToken = readerOpenGeneration;
+        applyLayoutStyles();
+        const completed = await repaginate({
+          initial: true,
+          targetBlockIndex: anchor ? anchor.bi : (book.lastBlockIndex || 0),
+          allowPartial: true
+        });
+        if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return;
+        if (anchor && state.readerConfig.viewMode !== 'scroll') {
+          restoreReadingAnchor(anchor);
+        }
+        renderReaderPages({ skipDbSave: true });
+        if (book._paginationPartial) {
+          scheduleBackgroundFullPagination(book, openToken, anchor || { bi: book.lastBlockIndex || 0, offset: book.lastBlockOffset || 0 });
+        }
+      }, delayMs);
+    }
+
     // 返回书库：浮窗「返回书库」与 Esc 共用同一套收尾逻辑
     function goBackToLibrary() {
       // 离开阅读器：作废尚未完成的后台分页，避免在书库界面继续占用主线程。
       readerOpenGeneration++;
       cancelBackgroundPaginationSchedule();
+      cancelScheduledRelayout();
       paginationTasks.cancel();
       clearContinuation();
       clearTimeout(saveProgressTimer);
-      if (state.currentBook) {
-        saveQuickProgress(state.currentBook);
-        saveBookDB(state.currentBook);
-        delete state.currentBook._paginationPartial;
-        delete state.currentBook._paginationPartialRange;
+      const closingBook = state.currentBook;
+      if (closingBook) {
+        // 进度只写轻量的 localStorage（<1ms），避免退出时把几十 MB 的 fileBytes + rawBlocks 重写进 IndexedDB。
+        saveQuickProgress(closingBook);
+        delete closingBook._paginationPartial;
+        delete closingBook._paginationPartialRange;
+        closingBook.pages = undefined;
       }
-      exitFullscreenIfAny();
+      // 先清空 currentBook 并隐藏阅读视图，再退出全屏，彻底杜绝隐藏后触发 160x140 重排。
+      state.currentBook = null;
+      lastLayoutSig = '';
+      lastLayoutBookId = '';
       $('reader-view').classList.add('hidden');
       $('library-view').classList.remove('hidden');
+      exitFullscreenIfAny();
       if (state.currentNav === 'notes') showNotesView();
       else renderLibrary();
     }
@@ -1452,18 +1591,8 @@
           document.body.appendChild(modal);
         }
       }
-      if (state.currentBook) {
-        setTimeout(async () => {
-          const book = state.currentBook;
-          const anchor = getReadingAnchor();
-          applyLayoutStyles();
-          const completed = await repaginate();
-          if (!completed || state.currentBook !== book) return;
-          if (anchor && state.readerConfig.viewMode !== 'scroll') {
-            restoreReadingAnchor(anchor);
-          }
-          renderReaderPages({ skipDbSave: true });
-        }, 120);
+      if (isReaderVisible()) {
+        scheduleRelayout(180);
       }
     }
     document.addEventListener('fullscreenchange', updateFullscreenIcons);
@@ -1511,19 +1640,8 @@
 
     let resizeTimer = null;
     window.addEventListener('resize', () => {
-      if (!state.currentBook) return;
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(async () => {
-        const book = state.currentBook;
-        const anchor = getReadingAnchor();
-        applyLayoutStyles();
-        const completed = await repaginate();
-        if (!completed || state.currentBook !== book) return;
-        if (anchor && state.readerConfig.viewMode !== 'scroll') {
-          restoreReadingAnchor(anchor);
-        }
-        renderReaderPages({ skipDbSave: true });
-      }, 200);
+      if (!isReaderVisible()) return;
+      scheduleRelayout(200);
     });
 
     // ==================== GitHub REST API 私有仓直连 & 文件夹书架同步 ====================
@@ -3230,13 +3348,26 @@
       $('library-view').classList.add('hidden');
       applyThemeColors();
       applyLayoutStyles();
-      const completed = await repaginate();
-      if (!completed) return;
+      if (state.readerConfig.viewMode !== 'scroll') {
+        const openToken = readerOpenGeneration;
+        const completed = await repaginate({
+          initial: true,
+          targetBlockIndex: blockIdx >= 0 ? blockIdx : (bk.lastBlockIndex || 0),
+          allowPartial: true
+        });
+        if (!completed || openToken !== readerOpenGeneration || state.currentBook !== bk) return;
+        if (bk._paginationPartial) {
+          scheduleBackgroundFullPagination(bk, openToken, {
+            bi: blockIdx >= 0 ? blockIdx : (bk.lastBlockIndex || 0),
+            offset: blockOffset >= 0 ? blockOffset : 0
+          });
+        }
+      }
 
       if (blockIdx >= 0) {
         await jumpToBookLocation({ blockIndex: blockIdx, blockOffset });
       } else {
-        await renderReaderPages();
+        await renderReaderPages({ skipDbSave: true });
         showToast('未能精确定位，已打开当前位置');
       }
     }
@@ -4917,8 +5048,25 @@
       const wantOff = (typeof offset === 'number' && isFinite(offset) && offset >= 0) ? offset : -1;
 
       const cached = pageIndexCache.get(book);
-      if (cached && cached.pages === pages && wantOff < 0 && cached.byBlock.has(targetBi)) {
-        return cached.byBlock.get(targetBi);
+      if (cached && cached.pages === pages) {
+        if (wantOff < 0 && cached.byBlock.has(targetBi)) {
+          return cached.byBlock.get(targetBi);
+        }
+        if (wantOff >= 0 && cached.byBlockPages && cached.byBlockPages.has(targetBi)) {
+          const candidates = cached.byBlockPages.get(targetBi);
+          for (let c = 0; c < candidates.length; c++) {
+            const pi = candidates[c];
+            const pg = pages[pi];
+            if (!pg) continue;
+            for (const x of pg) {
+              if (!x || x._bi !== targetBi) continue;
+              const base = Number(x._start) || 0;
+              const len = String(x.text || '').length;
+              if (wantOff >= base && wantOff < base + len) return pi;
+            }
+          }
+          return candidates[0];
+        }
       }
 
       if (wantOff >= 0) {
@@ -5060,7 +5208,11 @@
         if (hit) blockIdx = hit._bi;
       }
       blockIdx = Math.max(0, Math.min((book.rawBlocks || []).length - 1, blockIdx));
+      const targetOff = (typeof target.blockOffset === 'number' && isFinite(target.blockOffset) && target.blockOffset >= 0)
+        ? target.blockOffset
+        : 0;
       book.lastBlockIndex = blockIdx;
+      book.lastBlockOffset = targetOff;
 
       if (book._paginationPartial && state.readerConfig.viewMode !== 'scroll') {
         const range = book._paginationPartialRange;
@@ -5068,13 +5220,21 @@
           (typeof target.pageIndex === 'number' && target.pageIndex >= (book.pages || []).length);
         if (outsidePartial) {
           cancelBackgroundPaginationSchedule();
-          const completed = await repaginate();
-          if (!completed || state.currentBook !== book) return;
+          const openToken = readerOpenGeneration;
+          const completed = await repaginate({
+            initial: true,
+            targetBlockIndex: blockIdx,
+            allowPartial: true
+          });
+          if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
+          if (book._paginationPartial) {
+            scheduleBackgroundFullPagination(book, openToken, { bi: blockIdx, offset: targetOff });
+          }
         }
       }
 
       if (state.readerConfig.viewMode === 'scroll') {
-        await renderReaderPages();
+        await renderReaderPages({ skipDbSave: true });
         requestAnimationFrame(() => {
           const wrap = $('page-left-wrapper');
           const leaf = $('page-left');
@@ -5089,12 +5249,21 @@
         });
       } else {
         if (!book.pages || !book.pages.length) {
-          const completed = await repaginate();
-          if (!completed) return;
+          const openToken = readerOpenGeneration;
+          const completed = await repaginate({
+            initial: true,
+            targetBlockIndex: blockIdx,
+            allowPartial: true
+          });
+          if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
+          if (book._paginationPartial) {
+            scheduleBackgroundFullPagination(book, openToken, { bi: blockIdx, offset: targetOff });
+          }
         }
         const pageIdx = findPageOfBlock(book, blockIdx, target.blockOffset);
         state.currentPageIndex = alignPageForMode(pageIdx);
-        await renderReaderPages();
+        pendingReadingAnchor = { bi: blockIdx, offset: targetOff };
+        await renderReaderPages({ skipDbSave: true });
       }
     }
 
@@ -5620,7 +5789,10 @@
       }
 
       ensureBlockIndices(book);
+      cancelScheduledRelayout();
       state.currentBook = book;
+      lastLayoutSig = '';
+      lastLayoutBookId = '';
       state.currentPageIndex = alignPageForMode(book.lastPageIndex || 0);
       book.hasBeenRead = true;
       book.lastReadAt = Date.now();
@@ -5632,53 +5804,35 @@
       applyThemeColors();
       applyLayoutStyles();
       requestAnimationFrame(async () => {
-        if (openToken !== readerOpenGeneration || state.currentBook !== book) return;
+        if (openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return;
         const anchorBlock = Math.max(0, Number(book.lastBlockIndex) || 0);
+        const anchorOffset = Math.max(0, Number(book.lastBlockOffset) || 0);
+
+        if (state.readerConfig.viewMode === 'scroll') {
+          if (anchorBlock > 0) jumpToBookLocation({ blockIndex: anchorBlock });
+          else renderReaderPages({ skipDbSave: true });
+          return;
+        }
+
         const hasReliableBlockAnchor = !(anchorBlock === 0 && Number(book.lastPageIndex) > 0);
         const completed = await repaginate({
           initial: true,
           targetBlockIndex: anchorBlock,
           allowPartial: hasReliableBlockAnchor
         });
-        if (!completed || state.currentBook !== book) return;
+        if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
 
-        if (state.readerConfig.viewMode === 'scroll') {
-          if (anchorBlock > 0) {
-            jumpToBookLocation({ blockIndex: anchorBlock });
-            return;
-          }
-        } else if (hasReliableBlockAnchor) {
-          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchorBlock, book.lastBlockOffset || 0));
-          pendingReadingAnchor = { bi: anchorBlock, offset: Math.max(0, Number(book.lastBlockOffset) || 0) };
+        if (hasReliableBlockAnchor) {
+          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchorBlock, anchorOffset));
+          pendingReadingAnchor = { bi: anchorBlock, offset: anchorOffset };
         } else {
           state.currentPageIndex = alignPageForMode(book.lastPageIndex || 0);
         }
-        renderReaderPages();
+        renderReaderPages({ skipDbSave: true });
 
-        // 当前章节已可读后再补齐全书。期间可以正常阅读已排好的章节；
-        // 到章节末尾时提示后台仍在排版，完成后按原文块索引恢复当前位置。
+        // 当前章节/窗口已可读后再平滑补齐全书（时间片让出，不阻塞音乐与交互）。
         if (book._paginationPartial) {
-          const finishWholeBook = async () => {
-            if (openToken !== readerOpenGeneration || state.currentBook !== book || !$('reader-view') ||
-                $('reader-view').classList.contains('hidden')) return;
-            const keepBlock = Math.max(0, Number(getCurrentReadingBlockIndex()) || anchorBlock);
-            const fullDone = await repaginate({ waitForSelectionClear: true });
-            if (!fullDone || state.currentBook !== book) return;
-            state.currentPageIndex = alignPageForMode(findPageOfBlock(book, keepBlock));
-            renderReaderPages({ skipDbSave: true });
-          };
-          cancelBackgroundPaginationSchedule();
-          if (typeof window.requestIdleCallback === 'function') {
-            backgroundPaginationIdleId = window.requestIdleCallback(() => {
-              backgroundPaginationIdleId = null;
-              finishWholeBook();
-            }, { timeout: 900 });
-          } else {
-            backgroundPaginationTimer = setTimeout(() => {
-              backgroundPaginationTimer = 0;
-              finishWholeBook();
-            }, 120);
-          }
+          scheduleBackgroundFullPagination(book, openToken, { bi: anchorBlock, offset: anchorOffset });
         }
       });
     }
@@ -5801,32 +5955,51 @@
 
     function saveBookProgressDebounced(book) {
       if (!book) return;
-      saveQuickProgress(book);
       clearTimeout(saveProgressTimer);
       saveProgressTimer = setTimeout(() => {
-        saveBookDB(book);
-      }, 2500);
+        saveQuickProgress(book);
+      }, 150);
     }
 
     // ==================== 分页 ====================
 
-    // 块号 → 页码的映射缓存：每页取首个出现的块。
+    // 块号 → 页码的映射缓存：同时保留首次出现页与跨页全部候选页，让带 offset 的查询也走 O(1) 定位。
     function cachePageIndexByBlock(book) {
       const byBlock = new Map();
+      const byBlockPages = new Map();
       for (let pageIndex = 0; pageIndex < book.pages.length; pageIndex++) {
-        for (const item of book.pages[pageIndex]) {
-          if (item && typeof item._bi === 'number' && !byBlock.has(item._bi)) {
-            byBlock.set(item._bi, pageIndex);
+        const pg = book.pages[pageIndex];
+        for (const item of pg) {
+          if (!item || typeof item._bi !== 'number') continue;
+          if (!byBlock.has(item._bi)) byBlock.set(item._bi, pageIndex);
+          let list = byBlockPages.get(item._bi);
+          if (!list) {
+            list = [pageIndex];
+            byBlockPages.set(item._bi, list);
+          } else if (list[list.length - 1] !== pageIndex) {
+            list.push(pageIndex);
           }
         }
       }
-      pageIndexCache.set(book, { pages: book.pages, byBlock });
+      pageIndexCache.set(book, { pages: book.pages, byBlock, byBlockPages });
     }
 
+    const contentSigCache = new WeakMap();
+
     // 用于持久分页缓存的轻量内容指纹。只纳入会影响分页断点的内容/样式；
-    // 图片本身的 data URL 不参与哈希，只纳入尺寸与失效状态，避免反复扫描大型 Base64。
+    // 通过 WeakMap 缓存计算结果，避免切换全屏或命中缓存时重复全书哈希。
     function getPaginationContentSignature(book) {
       const blocks = (book && book.rawBlocks) || [];
+      const parseVer = (book && book.parseVer) || 0;
+      let deadCount = 0;
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (b && b.type === 'img' && b.dead) deadCount++;
+      }
+      const cached = contentSigCache.get(blocks);
+      if (cached && cached.parseVer === parseVer && cached.len === blocks.length && cached.deadCount === deadCount) {
+        return cached.sig;
+      }
       let hash = 2166136261;
       const feed = value => {
         const str = String(value == null ? '' : value);
@@ -5837,7 +6010,7 @@
         hash ^= 31;
         hash = Math.imul(hash, 16777619) >>> 0;
       };
-      feed(book && book.parseVer || 0);
+      feed(parseVer);
       feed(blocks.length);
       for (let i = 0; i < blocks.length; i++) {
         const b = blocks[i] || {};
@@ -5861,12 +6034,18 @@
           }
         }
       }
-      return `${blocks.length}:${(hash >>> 0).toString(36)}`;
+      const sig = `${blocks.length}:${(hash >>> 0).toString(36)}`;
+      contentSigCache.set(blocks, { parseVer, len: blocks.length, deadCount, sig });
+      return sig;
     }
 
-    // EPUB spine 文件开头及目录锚点会标记 forceNewPage。
-    // 单页模式可以先排目标段落所在章节；双页模式则必须先知道前文页数奇偶，
-    // 否则章节起始页的左右页对齐可能暂时错误。
+    const PARTIAL_CHAPTER_MAX_BLOCKS = 320;
+    const PARTIAL_WINDOW_BEFORE = 120;
+    const PARTIAL_WINDOW_AFTER = 160;
+    const PARTIAL_MIN_BOOK_BLOCKS = 350;
+
+    // 单双页均支持先排当前章节/窗口：双页 forceChapterStart 已固定章首从左页开始，
+    // 章节内部左右配对不依赖前文页数奇偶；超大单章或无分章书籍则截取锚点附近窗口秒开。
     function getChapterBlockRange(blocks, targetBlockIndex) {
       if (!Array.isArray(blocks) || !blocks.length) return null;
       const target = Math.max(0, Math.min(blocks.length - 1, Number(targetBlockIndex) || 0));
@@ -5875,21 +6054,57 @@
       let end = target + 1;
       while (end < blocks.length && !(blocks[end] && blocks[end].forceNewPage)) end++;
       if (end <= start) return null;
-      return { start, end };
+      if (end - start > PARTIAL_CHAPTER_MAX_BLOCKS) {
+        const winStart = Math.max(start, target - PARTIAL_WINDOW_BEFORE);
+        const winEnd = Math.min(end, target + PARTIAL_WINDOW_AFTER);
+        return { start: winStart, end: winEnd, windowed: winStart !== start };
+      }
+      return { start, end, windowed: false };
     }
 
-    // 统一管理分页任务：开始新任务、布局失效、延迟重排和 UI 让出均走同一入口。
+    // 统一管理分页任务：开始新任务、布局失效、延迟重排和带间隔的时间片让出均走同一入口。
     const paginationTasks = {
       id: 0, timer: 0,
       cancel() { this.id++; clearTimeout(this.timer); this.timer = 0; },
       start(book) { this.cancel(); return { id: this.id, book }; },
       current(task) { return !!task && task.id === this.id && task.book === state.currentBook; },
-      yield(task) { return yieldToUI().then(() => this.current(task)); },
+      yield(task, delayMs = 0) {
+        return new Promise(resolve => setTimeout(resolve, delayMs)).then(() => this.current(task));
+      },
       debounce(callback, delay = 60) {
         this.cancel();
         this.timer = setTimeout(() => { this.timer = 0; callback(); }, delay);
       }
     };
+
+    function scheduleBackgroundFullPagination(book, openToken, anchor) {
+      cancelBackgroundPaginationSchedule();
+      const finishWholeBook = async () => {
+        if (openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return;
+        const liveAnchor = getReadingAnchor() || anchor;
+        const fullDone = await repaginate({
+          waitForSelectionClear: true,
+          background: true
+        });
+        if (!fullDone || openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return;
+        const finalAnchor = getReadingAnchor() || liveAnchor;
+        if (finalAnchor && state.readerConfig.viewMode !== 'scroll') {
+          restoreReadingAnchor(finalAnchor);
+        }
+        renderReaderPages({ skipDbSave: true });
+      };
+      if (typeof window.requestIdleCallback === 'function') {
+        backgroundPaginationIdleId = window.requestIdleCallback(() => {
+          backgroundPaginationIdleId = null;
+          finishWholeBook();
+        }, { timeout: 1200 });
+      } else {
+        backgroundPaginationTimer = setTimeout(() => {
+          backgroundPaginationTimer = 0;
+          finishWholeBook();
+        }, 260);
+      }
+    }
 
     // 后台补齐全书时，不在用户正在划选/连续跨页选中文字时替换可见页 DOM。
     async function waitForReaderSelectionClear(task) {
@@ -5905,15 +6120,19 @@
       return false;
     }
 
+    let lastCheckedFontFamily = '';
+
     async function repaginate(options = {}) {
       const book = state.currentBook;
-      if (!book) return false;
+      if (!book || state.readerConfig.viewMode === 'scroll') return false;
+      const rv = $('reader-view');
+      if (rv && rv.classList.contains('hidden')) return false;
+
       const task = paginationTasks.start(book);
       ensureBlockIndices(book);
-      if (document.fonts && document.fonts.ready) {
-        try { await document.fonts.ready; } catch (error) {}
-        if (!paginationTasks.current(task)) return false;
-      }
+      const isBg = Boolean(options.background);
+      const SLICE_BUDGET_MS = isBg ? 8 : 16;
+      const YIELD_PAUSE_MS = isBg ? 16 : 0;
 
       const allBlocks = book.rawBlocks || [];
       let blocks = allBlocks;
@@ -5922,8 +6141,12 @@
       if (!pageLeft || !measure) return false;
 
       const cs = getComputedStyle(pageLeft);
-      const availW = Math.max(160, pageLeft.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
-      const availH = Math.max(140, pageLeft.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+      const rawAvailW = pageLeft.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      const rawAvailH = pageLeft.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+      if (rawAvailW < 100 || rawAvailH < 100) return false;
+
+      const availW = Math.max(160, rawAvailW);
+      const availH = Math.max(140, rawAvailH);
       const isDual = state.readerConfig.viewMode === 'dual';
       const fontSize = Number(state.readerConfig.fontSize) || 22;
       const lineH = fontSize * 1.72;
@@ -5932,37 +6155,16 @@
       const blockMargin = (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) * 0.75;
       const fontFamily = cs.fontFamily || getComputedStyle(document.documentElement).getPropertyValue('--reader-font-family');
       let fontLoadState = document.fonts ? document.fonts.status : 'unavailable';
-      if (document.fonts && typeof document.fonts.load === 'function') {
+      if (document.fonts && typeof document.fonts.load === 'function' &&
+          (lastCheckedFontFamily !== fontFamily || document.fonts.status === 'loading')) {
         try {
           await document.fonts.load(`${fontSize}px ${fontFamily}`, '中文阅读');
           await document.fonts.ready;
+          lastCheckedFontFamily = fontFamily;
         } catch (error) {}
         if (!paginationTasks.current(task)) return false;
         fontLoadState = document.fonts.status;
       }
-
-      // 测量区复用真实页面的内容宽度、字体、字距和行高。
-      measure.style.width = availW + 'px';
-      measure.innerHTML = `<div style="width:${availW}px;"><div id="m-row" style="width:${availW}px;font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;"></div></div>`;
-      const measureRow = $('m-row');
-      if (!measureRow) return false;
-
-      const measureBlocks = items => {
-        if (!items.length) return [];
-        measureRow.innerHTML = items.map(it => blockHtml(it)).join('');
-        const nodes = measureRow.children;
-        const out = new Array(nodes.length);
-        for (let i = 0; i < nodes.length; i++) {
-          const rect = nodes[i].getBoundingClientRect();
-          // blockHtml 为标题/段落显式定义了边距；避免每个节点再调用一次 getComputedStyle。
-          out[i] = {
-            h: rect.height,
-            mt: items[i] && items[i].type === 'heading' ? blockMargin : 0,
-            mb: paraSpacing
-          };
-        }
-        return out;
-      };
 
       // 分页缓存必须覆盖所有会改变断点的因素：可用宽高、单双页、字体状态及原书内容指纹。
       const contentSignature = getPaginationContentSignature(book);
@@ -5971,25 +6173,6 @@
         fontSize, letterSpacing, paraSpacing, fontFamily, fontLoadState,
         lineH.toFixed(2), blockMargin.toFixed(2), contentSignature
       ].join('|');
-      const geoCache = repaginate.geoCache || (repaginate.geoCache = new WeakMap());
-      const readCachedGeo = b => {
-        if (!b || typeof b !== 'object') return null;
-        const hit = geoCache.get(b);
-        if (!hit || hit.layoutKey !== layoutKey || hit.text !== b.text ||
-            hit.type !== b.type || hit.bold !== !!b.bold || hit.spans !== b.spans) return null;
-        return hit.geo;
-      };
-      const writeCachedGeo = (b, geo) => {
-        if (!b || typeof b !== 'object') return;
-        geoCache.set(b, {
-          layoutKey,
-          text: b.text,
-          type: b.type,
-          bold: !!b.bold,
-          spans: b.spans,
-          geo
-        });
-      };
 
       // 对带颜色/粗体 span 的段落切片，避免跨页后前半段仍渲染整段原始 spans。
       const sliceSpans = (spans, start, end, fullText) => {
@@ -6016,9 +6199,7 @@
           type: 'p',
           text,
           spans,
-          // 被截断的前半段：其末行在原段落里是一整行（两端对齐撑满），
-          // 单独渲染时却成了"段落末行"而按左对齐收缩，右侧留出近一个字的空位。
-          // 标记后渲染时强制末行也两端对齐，与原段落排版保持一致。
+          // 被截断的前半段：强制末行也两端对齐，与原段落排版保持一致。
           justifyLast: end < fullText.length,
           forceNewPage: start === 0 ? !!b.forceNewPage : false,
           // 片段在原文块内的起始字符偏移：跨页划选靠它把 DOM 端点还原成原文区间
@@ -6026,7 +6207,7 @@
         };
       };
 
-      // 先尝试恢复 IndexedDB 中的完整分页断点。每个断点只保存原始块索引，
+      // 先尝试恢复内存/IndexedDB 中的多槽 LRU 分页断点。每个断点只保存原始块索引，
       // 若段落被拆开才额外保存字符起止位置，不重复保存整段文本。
       const sourceByBi = new Map();
       allBlocks.forEach((b, i) => {
@@ -6060,7 +6241,7 @@
 
       let persistedLayout = null;
       try {
-        persistedLayout = await loadBookLayoutDB(book.id);
+        persistedLayout = await loadBookLayoutDB(book.id, layoutKey);
       } catch (error) {}
       if (!paginationTasks.current(task)) return false;
       const cachedPages = restorePersistedLayout(persistedLayout);
@@ -6069,30 +6250,85 @@
         book._paginationPartial = false;
         delete book._paginationPartialRange;
         cachePageIndexByBlock(book);
+        lastLayoutBookId = book.id;
+        lastLayoutSig = getCurrentViewportLayoutSig();
         measure.innerHTML = '';
         return paginationTasks.current(task);
       }
 
-      // 冷启动时先排上次阅读位置所在章节。仅用于单页模式，避免双页章节奇偶对齐偏差。
+      // 测量区复用真实页面的内容宽度、字体、字距和行高；仅在缓存未命中时才触碰测量 DOM。
+      measure.style.width = availW + 'px';
+      measure.innerHTML = `<div style="width:${availW}px;"><div id="m-row" style="width:${availW}px;font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;"></div></div>`;
+      const measureRow = $('m-row');
+      if (!measureRow) return false;
+
+      const measureBlocks = items => {
+        if (!items.length) return [];
+        measureRow.innerHTML = items.map(it => blockHtml(it)).join('');
+        const nodes = measureRow.children;
+        const out = new Array(nodes.length);
+        for (let i = 0; i < nodes.length; i++) {
+          const rect = nodes[i].getBoundingClientRect();
+          out[i] = {
+            h: rect.height,
+            mt: items[i] && items[i].type === 'heading' ? blockMargin : 0,
+            mb: paraSpacing
+          };
+        }
+        return out;
+      };
+
+      // 多桶 LRU geoCache：全屏/非全屏切换保留各自测量结果，避免来回切换全部重测。
+      const geoBuckets = repaginate.geoBuckets || (repaginate.geoBuckets = new Map());
+      let geoCache = geoBuckets.get(layoutKey);
+      if (!geoCache) {
+        geoCache = new WeakMap();
+        geoBuckets.set(layoutKey, geoCache);
+        while (geoBuckets.size > 4) {
+          geoBuckets.delete(geoBuckets.keys().next().value);
+        }
+      } else {
+        geoBuckets.delete(layoutKey);
+        geoBuckets.set(layoutKey, geoCache);
+      }
+      const readCachedGeo = b => {
+        if (!b || typeof b !== 'object') return null;
+        const hit = geoCache.get(b);
+        if (!hit || hit.text !== b.text || hit.type !== b.type ||
+            hit.bold !== !!b.bold || hit.spans !== b.spans) return null;
+        return hit.geo;
+      };
+      const writeCachedGeo = (b, geo) => {
+        if (!b || typeof b !== 'object') return;
+        geoCache.set(b, {
+          text: b.text,
+          type: b.type,
+          bold: !!b.bold,
+          spans: b.spans,
+          geo
+        });
+      };
+
+      // 单双页通用：大书首次或未命中缓存时先排当前章节/窗口，后台再平滑补齐全书。
       let partialRange = null;
       const targetBlock = Number(options.targetBlockIndex ?? book.lastBlockIndex ?? 0);
       if (options.initial === true && options.allowPartial !== false &&
-          !isDual && state.readerConfig.viewMode === 'single') {
+          !isBg && allBlocks.length > PARTIAL_MIN_BOOK_BLOCKS) {
         const candidate = getChapterBlockRange(allBlocks, targetBlock);
-        if (candidate && candidate.end - candidate.start < allBlocks.length * 0.8) {
+        if (candidate && candidate.end - candidate.start < allBlocks.length * 0.85) {
           partialRange = candidate;
           blocks = allBlocks.slice(candidate.start, candidate.end);
         }
       }
 
-      // 仅测量当前待排章节的文本块；完整排版会在后台分批测量其余内容。
+      // 仅测量当前待排范围缺失的文本块；按时间片预算让出主线程。
       const missing = [];
       for (const b of blocks) {
         if (!b || b.type === 'img' || readCachedGeo(b)) continue;
         missing.push(b);
       }
-      const MEASURE_BATCH_SIZE = 160;
-      const YIELD_EVERY_BLOCKS = MEASURE_BATCH_SIZE * 4;
+      const MEASURE_BATCH_SIZE = isBg ? 32 : 64;
+      let sliceStart = performance.now();
       for (let i = 0; i < missing.length; i += MEASURE_BATCH_SIZE) {
         if (!paginationTasks.current(task)) return false;
         const batch = missing.slice(i, i + MEASURE_BATCH_SIZE);
@@ -6100,8 +6336,9 @@
         for (let j = 0; j < batch.length; j++) {
           writeCachedGeo(batch[j], geos[j] || { h: lineH, mt: 0, mb: paraSpacing });
         }
-        if (i + batch.length < missing.length && (i + batch.length) % YIELD_EVERY_BLOCKS === 0) {
-          if (!(await paginationTasks.yield(task))) return false;
+        if (i + batch.length < missing.length && (performance.now() - sliceStart >= SLICE_BUDGET_MS)) {
+          if (!(await paginationTasks.yield(task, YIELD_PAUSE_MS))) return false;
+          sliceStart = performance.now();
         }
       }
 
@@ -6114,7 +6351,6 @@
       };
 
       // 为需要拆分的段落只渲染一次完整 DOM，再通过 Range 读取不同前缀的实际排版高度。
-      // 二分搜索期间不再反复 innerHTML + layout，避免双页遇到大量长段落时卡顿。
       const createPrefixHeightReader = b => {
         measureRow.innerHTML = blockHtml(b);
         const el = measureRow.firstElementChild;
@@ -6141,8 +6377,6 @@
             else {
               range.setStart(parts[0].node, 0);
               range.setEnd(part.node, cut - part.start);
-              // Range 的文字矩形通常小于 CSS line-height；按垂直不重叠的文字行计数，
-              // 再乘实际行高，避免把行高估小而导致页底裁字。
               const rects = range.getClientRects();
               let lines = 0;
               let lastBottom = -Infinity;
@@ -6163,7 +6397,6 @@
         };
       };
 
-      // 找到当前剩余高度内能容纳的最大段落前缀。实际文字只布局一次，二分过程只读 Range 几何信息。
       const fitParagraphHead = (b, maxPx, fullGeo) => {
         const text = String(b.text || '');
         const n = text.length;
@@ -6222,8 +6455,6 @@
         return best;
       };
 
-      // 分页断点由实际可容纳的文字位置决定，不再回退到逗号/句号。
-      // 中文可以在任意字符之间自然续页；只避免切开 Unicode 代理对和 CRLF。
       const chooseNaturalBreak = (text, maxChars) => {
         let cut = Math.max(1, Math.min(text.length - 1, maxChars | 0));
         const before = text.charCodeAt(cut - 1);
@@ -6237,7 +6468,7 @@
 
       const pages = [];
       let cur = [];
-      let used = 0; // 从页首到最后一个块下沿，再加上最后一块的下外边距
+      let used = 0;
       let lastGeo = null;
 
       const flush = () => {
@@ -6253,8 +6484,6 @@
         if (isDual && pages.length % 2 === 1) pages.push([]);
       };
 
-      // CSS 相邻块的垂直外边距会折叠，实际间距取两者较大值，而不是简单相加。
-      // 页首上边距与页尾下边距由 .paged-leaf 归零，因此这里同步按相同规则计算。
       const placement = geo => {
         const base = cur.length
           ? used - lastGeo.mb + Math.max(lastGeo.mb, geo.mt)
@@ -6272,16 +6501,16 @@
         lastGeo = geo;
       };
 
-      // 原始块只顺序读取；需要拆段时把尾片段压栈，下一轮优先处理。
-      // 避免在长书上反复移动后续数万个数组元素。
       let sourceIndex = 0;
       const fragmentStack = [];
       let guard = 0;
+      sliceStart = performance.now();
 
       while (sourceIndex < blocks.length || fragmentStack.length) {
         if (++guard > 200000) break;
-        if (guard % 2048 === 0) {
-          if (!(await paginationTasks.yield(task))) return false;
+        if (guard % 16 === 0 && (performance.now() - sliceStart >= SLICE_BUDGET_MS)) {
+          if (!(await paginationTasks.yield(task, YIELD_PAUSE_MS))) return false;
+          sliceStart = performance.now();
         }
         const b = fragmentStack.length ? fragmentStack.pop() : blocks[sourceIndex++];
         if (!b) continue;
@@ -6291,14 +6520,12 @@
         let geo;
         if (b.type === 'img') {
           if (b.isCover) {
-            // 封面独占一页：占满整页可用高度，分页器据此把它单独放一页
             geo = { h: availH, mt: 0, mb: 0 };
           } else {
             const w = Number(b.w) || availW * 0.8;
             const h = Number(b.h) || availH * 0.4;
             const scale = Math.min(1, availW / Math.max(1, w));
             const shown = Math.min(availH * 0.45, h * scale);
-            // 图片容器使用与 CSS 相同的 0.75rem 上下边距。
             geo = { h: shown, mt: blockMargin, mb: blockMargin };
           }
         } else {
@@ -6331,13 +6558,11 @@
           }
         }
 
-        // 当前页剩余空间不足以容纳该块：先翻页，再按整页高度重新尝试。
         if (cur.length) {
           flush();
           pos = placement(geo);
         }
 
-        // 单个段落本身高于整页时，也按可容纳的最大前缀拆页，避免内容被页底裁切。
         if (isSplittable && pos.asLast > availH + 0.5) {
           const headChars = fitParagraphHead(b, availH, geo);
           if (headChars >= 2 && b.text.length - headChars >= 2) {
@@ -6351,7 +6576,6 @@
           }
         }
 
-        // 标题等不可拆块整体移到新页；图片在前面已按容器比例限高。
         place(b, geo);
         if (used > availH + 0.5) flush();
       }
@@ -6364,9 +6588,7 @@
         if (!selectionClear || !paginationTasks.current(task)) return false;
       }
 
-      // 浅拷贝一份：双页模式下要往里插入空白对齐页，不能改到分页时生成的原数组。
       const merged = pages.map(pg => pg.slice());
-
       if (isDual) {
         for (let i = 0; i < merged.length; i++) {
           const pg = merged[i];
@@ -6384,9 +6606,10 @@
       }
 
       cachePageIndexByBlock(book);
+      lastLayoutBookId = book.id;
+      lastLayoutSig = getCurrentViewportLayoutSig();
 
-      // 完整分页只存紧凑断点；段落正文始终以 rawBlocks 为唯一数据源。
-      // 空数组代表双页章节对齐产生的空白页。
+      // 非阻塞写入多槽 LRU 缓存（内存缓存已在 saveBookLayoutDB 开头同步写入）。
       if (!partialRange && paginationTasks.current(task)) {
         const compactPages = book.pages.map(page => page.map(item => {
           if (!item || typeof item._bi !== 'number') return null;
@@ -6400,9 +6623,7 @@
           }
           return [item._bi];
         }).filter(Boolean));
-        try {
-          await saveBookLayoutDB(book.id, { version: 2, key: layoutKey, pages: compactPages });
-        } catch (error) {}
+        saveBookLayoutDB(book.id, { version: 2, key: layoutKey, pages: compactPages }).catch(() => {});
       }
       return paginationTasks.current(task);
     }
@@ -6410,12 +6631,20 @@
     function repaginateDebounced() {
       paginationTasks.debounce(async () => {
         const book = state.currentBook;
-        if (!book) return;
+        if (!book || state.readerConfig.viewMode === 'scroll') return;
+        const openToken = readerOpenGeneration;
         const anchor = getReadingAnchor();
-        const completed = await repaginate();
-        if (!completed || state.currentBook !== book) return;
+        const completed = await repaginate({
+          initial: true,
+          targetBlockIndex: anchor ? anchor.bi : (book.lastBlockIndex || 0),
+          allowPartial: true
+        });
+        if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
         restoreReadingAnchor(anchor);
         renderReaderPages({ skipDbSave: true });
+        if (book._paginationPartial) {
+          scheduleBackgroundFullPagination(book, openToken, anchor);
+        }
       });
     }
 
@@ -6512,7 +6741,12 @@
       const step = state.readerConfig.viewMode === 'dual' ? 2 : 1;
       const total = state.currentBook.pages.length;
       const next = state.currentPageIndex + dir * step;
-      if (next < 0) return showToast('已经是第一页');
+      if (next < 0) {
+        if (state.currentBook._paginationPartial && state.currentBook._paginationPartialRange && state.currentBook._paginationPartialRange.start > 0) {
+          return showToast('当前窗口已到开头，正在后台排版全书其余章节');
+        }
+        return showToast('已经是第一页');
+      }
       if (next >= total) {
         if (state.currentBook._paginationPartial) return showToast('本章已排版完，正在后台排版全书其余章节');
         return showToast('已经是最后一页');
@@ -6807,12 +7041,20 @@
           if (!d.isLayout) return;
           requestAnimationFrame(async () => {
             const book = state.currentBook;
-            if (!book) return;
+            if (!book || state.readerConfig.viewMode === 'scroll') return;
+            const openToken = readerOpenGeneration;
             const anchor = getReadingAnchor();
-            const completed = await repaginate();
-            if (!completed || state.currentBook !== book) return;
+            const completed = await repaginate({
+              initial: true,
+              targetBlockIndex: anchor ? anchor.bi : (book.lastBlockIndex || 0),
+              allowPartial: true
+            });
+            if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
             restoreReadingAnchor(anchor);
             renderReaderPages({ skipDbSave: true });
+            if (book._paginationPartial) {
+              scheduleBackgroundFullPagination(book, openToken, anchor);
+            }
           });
         };
       });
@@ -7536,17 +7778,25 @@
           state.readerConfig.viewMode = b.dataset.mode;
           savePrefs();
           applyLayoutStyles();
-          const completed = await repaginate();
-          if (!completed || (book && state.currentBook !== book)) return;
-          if (book && anchor) {
-            if (state.readerConfig.viewMode === 'scroll') {
-              await jumpToBookLocation({ blockIndex: anchor.bi });
-            } else {
-              restoreReadingAnchor(anchor);
-              renderReaderPages({ skipDbSave: true });
-            }
-          } else {
-            await renderReaderPages();
+          if (!book) {
+            await renderReaderPages({ skipDbSave: true });
+            return;
+          }
+          if (state.readerConfig.viewMode === 'scroll') {
+            await jumpToBookLocation({ blockIndex: anchor ? anchor.bi : (book.lastBlockIndex || 0) });
+            return;
+          }
+          const openToken = readerOpenGeneration;
+          const completed = await repaginate({
+            initial: true,
+            targetBlockIndex: anchor ? anchor.bi : (book.lastBlockIndex || 0),
+            allowPartial: true
+          });
+          if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
+          if (anchor) restoreReadingAnchor(anchor);
+          renderReaderPages({ skipDbSave: true });
+          if (book._paginationPartial) {
+            scheduleBackgroundFullPagination(book, openToken, anchor);
           }
         };
       });
@@ -7582,12 +7832,20 @@
         applyLayoutStyles();
         requestAnimationFrame(async () => {
           const book = state.currentBook;
-          if (!book) return;
+          if (!book || state.readerConfig.viewMode === 'scroll') return;
+          const openToken = readerOpenGeneration;
           const anchor = getReadingAnchor();
-          const completed = await repaginate();
-          if (!completed || state.currentBook !== book) return;
+          const completed = await repaginate({
+            initial: true,
+            targetBlockIndex: anchor ? anchor.bi : (book.lastBlockIndex || 0),
+            allowPartial: true
+          });
+          if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
           restoreReadingAnchor(anchor);
           renderReaderPages({ skipDbSave: true });
+          if (book._paginationPartial) {
+            scheduleBackgroundFullPagination(book, openToken, anchor);
+          }
         });
       };
 
