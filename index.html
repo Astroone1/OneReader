@@ -6748,7 +6748,7 @@
         return showToast('已经是第一页');
       }
       if (next >= total) {
-        if (state.currentBook._paginationPartial) return showToast('本章已排版完，正在后台排版全书其余章节');
+        if (state.currentBook._paginationPartial) return;
         return showToast('已经是最后一页');
       }
       // 翻页前把原生选区固化成原文区间（逻辑选区），下一页继续沿用
