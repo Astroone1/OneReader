@@ -439,6 +439,10 @@
       </svg>
       <span id="book-act-cloud-upload-label">云仓库</span>
     </button>
+    <button id="book-act-save-local" type="button" title="把浏览器缓存的原始文件下载保存到本机（保留浏览器缓存）" class="hidden w-full flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-neutral-100 transition cursor-pointer text-left">
+      <svg class="w-4 h-4 text-neutral-700 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+      <span>存本地</span>
+    </button>
     <button id="book-act-purge-one" type="button" class="w-full flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-neutral-100 transition cursor-pointer text-left">
       <svg class="w-4 h-4 text-neutral-700 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/></svg>
       <span>释放本地空间</span>
@@ -1294,8 +1298,15 @@
         row.dataset.cacheBookId = book.id;
         row.dataset.cacheDeletable = canDelete ? '1' : '0';
 
-        const info = document.createElement('div');
-        info.className = 'flex-1 min-w-0 flex items-center gap-2';
+        const info = document.createElement('button');
+        info.type = 'button';
+        info.className = 'flex-1 min-w-0 flex items-center gap-2 text-left rounded-lg hover:bg-neutral-50 active:bg-neutral-100 transition cursor-pointer py-0.5 -my-0.5';
+        info.title = `点击立即阅读《${book.title || book.fileName || ''}》（使用浏览器本地缓存）`;
+        info.setAttribute('aria-label', `阅读《${book.title || book.fileName || ''}》`);
+        info.onclick = e => {
+          e.stopPropagation();
+          openCachedBookFromList(book.id);
+        };
         if (!canDelete) {
           const tag = document.createElement('span');
           tag.className = 'shrink-0 px-1.5 py-[1px] rounded-full border border-[#e05252] text-[#e05252] text-[11px] leading-[1.45] font-medium';
@@ -1304,7 +1315,7 @@
           info.appendChild(tag);
         }
         const title = document.createElement('span');
-        title.className = 'min-w-0 truncate text-[13.5px] text-[#2f2f2f]';
+        title.className = 'min-w-0 truncate text-[13.5px] text-[#2f2f2f] hover:text-black';
         title.textContent = book.title || book.fileName || '未命名图书';
         title.title = book.title || book.fileName || '';
         info.appendChild(title);
@@ -1459,6 +1470,54 @@
       updateStorageUsageDisplay();
       renderLibrary();
       showToast(`已删除《${b.title}》的本地缓存`);
+    }
+
+    // 从「缓存书籍明细」一键跳转阅读：收起缓存下拉并关闭云端弹窗，直接用浏览器本地缓存的 fileBytes 打开阅读
+    function openCachedBookFromList(bookId) {
+      const book = state.books.find(b => b.id === bookId);
+      setLocalCachePanelOpen(false);
+      const modal = $('cloud-hub-modal');
+      if (modal) modal.classList.add('hidden');
+      if (!book) return showToast('未找到该图书');
+      if (!book.fileBytes) {
+        updateStorageUsageDisplay();
+        renderLibrary();
+        return showToast('该书浏览器缓存已不存在，请重新拉取');
+      }
+      openBook(book);
+    }
+
+    // 把浏览器缓存的原文件导出保存到本机磁盘：只下载副本，不改动浏览器缓存、云端与阅读进度
+    function hasCachedFileBytes(book) {
+      const fb = book && book.fileBytes;
+      if (!fb) return false;
+      const len = fb.byteLength != null ? fb.byteLength : (fb.length != null ? fb.length : (fb.size || 0));
+      return len > 0;
+    }
+
+    function saveCachedBookToLocal(book) {
+      if (!hasCachedFileBytes(book)) {
+        return showToast('该书不在浏览器缓存中，无法保存到本地');
+      }
+      try {
+        const bytes = book.fileBytes instanceof Uint8Array ? book.fileBytes : new Uint8Array(book.fileBytes);
+        const blob = new Blob([bytes], { type: 'application/epub+zip' });
+        let fileName = String(book.fileName || '').trim();
+        if (!fileName) fileName = String(book.title || 'book').trim() || 'book';
+        fileName = fileName.replace(/[\\/:*?"<>|]/g, '_');
+        if (!/\.epub$/i.test(fileName)) fileName += '.epub';
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        showToast(`已将《${book.title || fileName}》存到本地（浏览器缓存仍保留）`);
+      } catch (e) {
+        showToast(`保存到本地失败：${e.message || '浏览器拒绝下载'}`);
+      }
     }
 
     // ==================== 全屏沉浸切换 ====================
@@ -4081,18 +4140,26 @@
             uploadBtn.title = '该书已在云仓库中';
           } else if (!book.fileBytes) {
             uploadBtn.title = '本地无原始文件，无法上传';
-          } else if (book.cloudMissing) {
+        } else if (book.cloudMissing) {
             uploadBtn.title = `云端已删除，重新上传到云仓库「${book.shelf}」`;
           } else {
             uploadBtn.title = `上传到云端书架「${book.shelf}」`;
           }
+        }
+        const saveLocalBtn = $('book-act-save-local');
+        if (saveLocalBtn) {
+          const cached = hasCachedFileBytes(book);
+          saveLocalBtn.classList.toggle('hidden', !cached);
+          saveLocalBtn.classList.toggle('flex', cached);
+          if (cached) saveLocalBtn.title = `把浏览器缓存的《${book.title || ''}》原始 EPUB 文件下载保存到本机`;
         }
         const pop = $('book-action-popover');
         pop.classList.remove('hidden');
         $('book-action-backdrop').classList.remove('hidden');
         const r = e.currentTarget.getBoundingClientRect();
         pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 200, r.right - 186))}px`;
-        pop.style.top = `${Math.min(window.innerHeight - 260, r.bottom + 6)}px`;
+        const popH = pop.offsetHeight || 300;
+        pop.style.top = `${Math.max(12, Math.min(window.innerHeight - popH - 12, r.bottom + 6))}px`;
       };
     }
 
@@ -7649,6 +7716,12 @@
         } catch (e) {
           showToast(`上传失败：${e.message || '请检查仓库权限'}`);
         }
+      };
+      $('book-act-save-local').onclick = () => {
+        const bk = state.books.find(b => b.id === state.activeMenuBookId);
+        closeBookMenu();
+        if (!bk) return;
+        saveCachedBookToLocal(bk);
       };
       $('book-act-purge-one').onclick = async () => {
         closeBookMenu();
