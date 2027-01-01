@@ -1102,24 +1102,52 @@
       return loaded;
     }
 
-    // 旧数据兼容：rawBlocks 里若是内嵌 base64 src，拆出为 Blob 写入 bookImages，块上改存 imgId，去掉大 src。
+    // base64 data URL 直接解码为 Uint8Array 并构造 Blob：比 fetch(dataUrl).blob() 快一个数量级（省去网络栈开销）
+    function dataUrlToBlobSync(dataUrl) {
+      try {
+        const comma = dataUrl.indexOf(',');
+        if (comma < 0) return null;
+        const head = dataUrl.slice(0, comma);
+        const mimeMatch = head.match(/^data:([^;]+)/i);
+        const mime = (mimeMatch && mimeMatch[1]) || 'image/jpeg';
+        if (!/;base64/i.test(head)) {
+          return new Blob([decodeURIComponent(dataUrl.slice(comma + 1))], { type: mime });
+        }
+        const b64 = dataUrl.slice(comma + 1).replace(/\s+/g, '');
+        const bin = atob(b64);
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        return new Blob([u8], { type: mime });
+      } catch (e) { return null; }
+    }
+
+    // 点开单本旧书时才执行的正文解耦：把该书的内嵌 base64 图片转成 Blob 存进 bookImages，
+    // 块上改存 imgId，干净的 rawBlocks 写回 bookBlocks。绝不放在首页启动或后台逐本跑。
     async function extractInlineImagesToStore(db, bookId, rawBlocks) {
       if (!db || !Array.isArray(rawBlocks)) return false;
       const pending = rawBlocks.filter(b => b && b.type === 'img' && typeof b.src === 'string' && b.src.startsWith('data:image/'));
       if (!pending.length) return false;
       const toPut = [];
+      const byDataUrl = new Map(); // 同一本书里重复出现的同一图片只存一份 Blob
       for (const b of pending) {
         try {
-          const res = await fetch(b.src);
-          const blob = await res.blob();
-          const key = b.imgId || `${bookId}:img:${b._bi}`;
-          b.imgId = key;
-          toPut.push({ id: key, blob, w: b.w || 0, h: b.h || 0 });
+          let blob = byDataUrl.get(b.src);
+          if (!blob) {
+            blob = dataUrlToBlobSync(b.src);
+            if (!blob) continue;
+            byDataUrl.set(b.src, blob);
+            const seqKey = `${bookId}:img_${byDataUrl.size - 1}`;
+            toPut.push({ id: seqKey, blob, w: b.w || 0, h: b.h || 0 });
+          }
+          // 复用同一 dataUrl 已分配的 imgId
+          const existingRec = toPut.find(r => r.blob === blob);
+          b.imgId = existingRec ? existingRec.id : `${bookId}:img_${b._bi}`;
         } catch (e) {}
       }
+      const blobById = new Map(toPut.map(r => [r.id, r.blob]));
       for (const b of pending) {
-        if (b.imgId) {
-          const u = createObjectUrlForBlob(bookId, b.imgId, toPut.find(x => x.id === b.imgId)?.blob);
+        if (b.imgId && blobById.has(b.imgId)) {
+          const u = createObjectUrlForBlob(bookId, b.imgId, blobById.get(b.imgId));
           if (u) b.src = u;
         }
       }
@@ -1131,19 +1159,13 @@
           await idbTxDone(tx);
         } catch (e) {}
       }
-      // 将干净的 rawBlocks（src 为短标识，避免持久化 blob: URL）写回 bookBlocks
+      // 写回干净的 rawBlocks（剥除运行时 src，只保留 imgId），仅当该记录在 bookBlocks 中存在时更新
       try {
-        const cleanBlocks = rawBlocks.map(b => {
-          if (b && b.type === 'img' && b.imgId) {
-            const { src, ...rest } = b;
-            return rest;
-          }
-          return b;
-        });
+        const cleanBlocks = sanitizeBlocksForStorage(rawBlocks);
         const rec = await idbReq(db.transaction(BOOK_BLOCKS_STORE, 'readonly').objectStore(BOOK_BLOCKS_STORE).get(bookId));
         if (rec) {
           const tx2 = db.transaction(BOOK_BLOCKS_STORE, 'readwrite');
-          tx2.objectStore(BOOK_BLOCKS_STORE).put({ ...rec, rawBlocks: cleanBlocks });
+          tx2.objectStore(BOOK_BLOCKS_STORE).put({ ...rec, rawBlocks: cleanBlocks, updatedAt: Date.now() });
           await idbTxDone(tx2);
         }
       } catch (e) {}
@@ -1332,7 +1354,7 @@
         const hasBlocksWrite = !opts.metaOnly && Array.isArray(b.rawBlocks) && !opts.clearBlocks;
 
         const stores = [BOOK_META_STORE];
-        if (db.objectStoreNames.contains('books') && (opts.clearFile || hasFileWrite)) stores.push('books');
+        if (db.objectStoreNames.contains('books') && (opts.clearFile || opts.clearBlocks || hasFileWrite)) stores.push('books');
         if (db.objectStoreNames.contains(BOOK_BLOCKS_STORE) && (opts.clearBlocks || hasBlocksWrite)) stores.push(BOOK_BLOCKS_STORE);
         if (opts.clearBlocks && db.objectStoreNames.contains(BOOK_IMAGES_STORE)) stores.push(BOOK_IMAGES_STORE);
 
@@ -1368,7 +1390,20 @@
         if (opts.clearFile) {
           if (stores.includes('books')) tx.objectStore('books').delete(b.id);
         } else if (hasFileWrite) {
-          tx.objectStore('books').put({ id: b.id, fileBytes: b.fileBytes });
+          tx.objectStore('books').put({ id: b.id, fileBytes: b.fileBytes, storageV: 'file-only' });
+        } else if (opts.clearBlocks && stores.includes('books')) {
+          // 清理正文缓存时同步剥掉旧混存整包中的 rawBlocks，避免下次打开又从旧表把旧正文读回来
+          const booksStore = tx.objectStore('books');
+          booksStore.get(b.id).onsuccess = () => {
+            const rec = booksStore.result || null;
+            if (rec && !rec._migratedV3 && Array.isArray(rec.rawBlocks)) {
+              if (hasNonEmptyBytes(rec.fileBytes)) {
+                booksStore.put({ id: b.id, fileBytes: rec.fileBytes, storageV: 'file-only' });
+              } else {
+                booksStore.put({ id: b.id, _migratedV3: true });
+              }
+            }
+          };
         }
         if (opts.clearBlocks) {
           if (stores.includes(BOOK_BLOCKS_STORE)) tx.objectStore(BOOK_BLOCKS_STORE).delete(b.id);
@@ -1453,7 +1488,48 @@
       } catch (e) { return null; }
     }
 
-    // 启动时只加载轻量元数据列表（booksMeta，每本几 KB），不读任何原文件或正文块。
+    // 启动一次性加载全部书籍元数据（一次性并发读取、一次性写入 booksMeta、一次性完整渲染首页，绝不渐进弹出）：
+    // - 已迁移过的启动：只读 booksMeta.getAll()（几 KB/本，1~2ms），完全不碰大记录。
+    // - 首次从旧版升级启动：并发读取旧 books 表全部记录后，只为每本书提取轻量元数据字段（封面、标题、进度、书签、toc、文件大小、云端标志），
+    //   在一个 IndexedDB 事务里一次性写入 booksMeta，并打全局标记 libraryMetaIndexedV3=1。
+    //   旧记录里的 rawBlocks 与 fileBytes 原封不动保留在旧表中，等用户真正点开哪本书时再迁移哪一本的正文与图片。
+    const META_INDEXED_FLAG = 'onereader_library_meta_indexed_v3';
+
+    function isMetaIndexDone() {
+      try { return localStorage.getItem(META_INDEXED_FLAG) === '1'; } catch (e) { return false; }
+    }
+
+    function extractLightMetaFromLegacyRecord(old, existingMeta) {
+      // 直接从旧记录读取字段构造纯元数据：不做 {...old} 展开，避免把大字段带进内存副本或解构遍历
+      const hasFile = hasNonEmptyBytes(old.fileBytes);
+      const hasBlocks = Array.isArray(old.rawBlocks) && old.rawBlocks.length > 0;
+      const base = {
+        id: old.id,
+        title: old.title, fileName: old.fileName, format: old.format || 'EPUB',
+        shelf: old.shelf || '', addedAt: old.addedAt, lastReadAt: old.lastReadAt,
+        coverUrl: old.coverUrl || '', hasBeenRead: old.hasBeenRead,
+        progressPercent: old.progressPercent, lastPageIndex: old.lastPageIndex,
+        lastBlockIndex: old.lastBlockIndex, lastBlockOffset: old.lastBlockOffset,
+        bookmarks: Array.isArray(old.bookmarks) ? old.bookmarks : [],
+        toc: Array.isArray(old.toc) ? old.toc : [],
+        parseVer: old.parseVer || 0,
+        isCloudOnly: Boolean(old.isCloudOnly),
+        cloudPath: old.cloudPath || '', cloudSha: old.cloudSha || '',
+        cloudSize: old.cloudSize || 0, cloudMissing: old.cloudMissing
+      };
+      // 若 booksMeta 里已有更新记录（例如之前加过书签或改过进度），以更新时间的较新者覆盖对应字段
+      if (existingMeta) {
+        for (const k of Object.keys(existingMeta)) {
+          if (k !== 'hasFile' && k !== 'hasBlocks' && k !== 'fileSize' && existingMeta[k] !== undefined) base[k] = existingMeta[k];
+        }
+      }
+      return bookToMeta(base, {
+        hasFile: hasFile || Boolean(existingMeta && existingMeta.hasFile),
+        fileSize: hasFile ? (old.fileBytes.byteLength || old.fileBytes.size || 0) : ((existingMeta && existingMeta.fileSize) || old.cloudSize || 0),
+        hasBlocks: hasBlocks || Boolean(existingMeta && existingMeta.hasBlocks)
+      });
+    }
+
     async function loadAllBooksMetaDB() {
       const db = await openDB();
       if (!db) return [];
@@ -1461,6 +1537,53 @@
       try {
         metas = await idbReq(db.transaction(BOOK_META_STORE, 'readonly').objectStore(BOOK_META_STORE).getAll()) || [];
       } catch (e) {}
+
+      // 检查旧表中是否还有未建立元数据索引的书：
+      // 首次升级时一次性并发读完旧记录，直接构造出所有书的元数据并在一个事务里写完，保证首页一次成型。
+      let legacyPending = [];
+      if (!isMetaIndexDone() && db.objectStoreNames.contains('books')) {
+        try {
+          const legacyAll = await idbReq(db.transaction('books', 'readonly').objectStore('books').getAll()) || [];
+          legacyPending = legacyAll.filter(r => r && !r._migratedV3 && r.storageV !== 'file-only' && (r.fileBytes || r.rawBlocks));
+        } catch (e) {}
+      } else if (db.objectStoreNames.contains('books')) {
+        // 已完成全局标记的常态启动：仅用 getAllKeys 看一眼是否有遗漏的新旧混存记录（只读主键，不反序列化大对象）
+        try {
+          const keys = await idbReq(db.transaction('books', 'readonly').objectStore('books').getAllKeys()) || [];
+          const existingIds = new Set(metas.map(m => m && m.id));
+          const missingKeys = keys.filter(k => {
+            if (existingIds.has(k)) return false;
+            return true;
+          });
+          if (missingKeys.length) {
+            legacyPending = (await Promise.all(missingKeys.map(k =>
+              idbReq(db.transaction('books', 'readonly').objectStore('books').get(k)).catch(() => null)
+            ))).filter(r => r && !r._migratedV3 && r.storageV !== 'file-only' && (r.fileBytes || r.rawBlocks));
+          }
+        } catch (e) {}
+      }
+
+      if (legacyPending.length) {
+        const byId = new Map(metas.map(m => [m.id, m]));
+        for (const old of legacyPending) {
+          const m = extractLightMetaFromLegacyRecord(old, byId.get(old.id));
+          byId.set(old.id, m);
+        }
+        const allMeta = Array.from(byId.values());
+        // 一个事务一次性写入全部元数据（只有纯字段，体积总共几十 KB~几百 KB，写入极快）
+        await new Promise(resolve => {
+          try {
+            const tx = db.transaction(BOOK_META_STORE, 'readwrite');
+            const st = tx.objectStore(BOOK_META_STORE);
+            for (const m of allMeta) st.put(m);
+            tx.oncomplete = resolve;
+            tx.onerror = tx.onabort = resolve;
+          } catch (e) { resolve(); }
+        });
+        metas = allMeta;
+      }
+      try { localStorage.setItem(META_INDEXED_FLAG, '1'); } catch (e) {}
+
       for (const m of metas) {
         if (!m) continue;
         if (m.hasFile == null) {
@@ -1472,130 +1595,79 @@
       return metas;
     }
 
-    // 后台渐进式旧数据迁移：先只取主键列表（不反序列化任何 fileBytes / rawBlocks），
-    // 再逐本 get(key) 拆分到新表并写入轻量占位标记覆写旧大记录。每本之间让出主线程，启动零卡顿。
-    let legacyMigrationPromise = null;
-    function ensureLegacyBooksMigratedInBackground() {
-      if (legacyMigrationPromise) return legacyMigrationPromise;
-      legacyMigrationPromise = runLegacyBooksMigration().finally(() => { legacyMigrationPromise = null; });
-      return legacyMigrationPromise;
+    // 兼容保留同名入口（云同步拉取前调用）：现在只确保元数据索引已建立（通常启动时已一次性完成，秒回）
+    async function ensureLegacyBooksMigratedInBackground() {
+      return loadAllBooksMetaDB();
     }
 
-    async function runLegacyBooksMigration() {
-      const db = await openDB();
-      if (!db || !db.objectStoreNames.contains('books')) return;
-      let keys = [];
-      try {
-        keys = await idbReq(db.transaction('books', 'readonly').objectStore('books').getAllKeys()) || [];
-      } catch (e) { return; }
-      if (!keys.length) {
-        try { localStorage.setItem('onereader_books_meta_migrated_v3', '1'); } catch (e) {}
-        return;
-      }
-
-      // 若存在旧版待迁移记录且当前书架尚未展示它们，显示一条轻提示避免用户以为书架为空
-      let notified = false;
-      for (const key of keys) {
-        // 每本之间短暂让出主线程（8ms），既不卡 UI 又能快速完成索引整理
-        await new Promise(r => setTimeout(r, 8));
-        try {
-          const exist = await idbReq(db.transaction(BOOK_META_STORE, 'readonly').objectStore(BOOK_META_STORE).get(key));
-          const rec = await idbReq(db.transaction('books', 'readonly').objectStore('books').get(key));
-          if (!rec || rec._migratedV3 || (!rec.fileBytes && !rec.rawBlocks)) continue;
-
-          if (!notified && !(state.books || []).some(m => m && m.id === key)) {
-            notified = true;
-            showToast('正在整理本地书库缓存索引…');
-          }
-
-          const mergedMeta = await migrateLegacyBookRecord(db, rec, exist);
-          // 用轻量占位标记覆写旧表中的巨型记录，释放磁盘占用
-          await new Promise(res => {
-            const tx = db.transaction('books', 'readwrite');
-            tx.objectStore('books').put({ id: key, _migratedV3: true });
-            tx.oncomplete = res; tx.onerror = res; tx.onabort = res;
-          });
-          const idx = (state.books || []).findIndex(m => m && m.id === key);
-          if (state.currentBook && state.currentBook.id === key) {
-            syncBookMetaToShelf(state.currentBook);
-          } else if (idx >= 0) {
-            state.books[idx] = { ...state.books[idx], ...mergedMeta, hasFile: mergedMeta.hasFile, hasBlocks: mergedMeta.hasBlocks, _metaMigrated: true };
-          } else {
-            state.books.push(mergedMeta);
-          }
-          mergeQuickProgress([mergedMeta]);
-          if ($('library-view') && !$('library-view').classList.contains('hidden') && typeof renderLibrary === 'function') renderLibrary();
-        } catch (e) {
-          console.warn('[OneReader] 后台迁移单本缓存失败：', e);
-        }
-      }
-      try { localStorage.setItem('onereader_books_meta_migrated_v3', '1'); } catch (e) {}
-      updateStorageUsageDisplay();
-    }
-
-    async function migrateLegacyBookRecord(db, old, existingMeta) {
+    // 单本旧记录完整拆表：只在「用户点开这一本书」或「需要它的原文件/正文时」才调用。
+    // 把旧 books 表里的 fileBytes 和 rawBlocks 拆分到新表，图片 base64 转 Blob 存 bookImages，
+    // 并把旧表中的大记录覆写为轻量标记（含 fileBytes 移入新 books 表后的干净结构）。
+    async function migrateSingleLegacyBookRecord(db, bookId, old, existingMeta) {
+      const meta = extractLightMetaFromLegacyRecord(old, existingMeta);
       const hasFile = hasNonEmptyBytes(old.fileBytes);
-      let fileBytes = hasFile ? old.fileBytes : null;
-      if (optsNeedOverride(fileBytes, existingMeta)) fileBytes = null;
+      const rawBlocks = Array.isArray(old.rawBlocks) ? old.rawBlocks.slice() : null;
 
-      // 解析 rawBlocks 中的内嵌 base64 图片 -> bookImages Blob
-      let rawBlocks = Array.isArray(old.rawBlocks) && old.rawBlocks.length ? old.rawBlocks : null;
+      // 抽离内嵌 base64 图片为 Blob 记录（不在这里逐张建 Blob URL，入库即可）
+      const imageEntries = [];
       if (rawBlocks) {
-        const imgEntries = [];
-        const byDataUrl = new Map(); // 同一本书内重复引用的图片只存一份 Blob
+        const byDataUrl = new Map();
+        let seq = 0;
         for (const b of rawBlocks) {
           if (!b || b.type !== 'img') continue;
           if (b.imgId) continue;
           const src = String(b.src || '');
           if (!src.startsWith('data:image/')) continue;
-          let entry = byDataUrl.get(src);
-          if (!entry) {
-            try {
-              const blob = await (await fetch(src)).blob();
-              const key = `${old.id}:${byDataUrl.size}`;
-              entry = { id: key, blob, w: b.w || 0, h: b.h || 0 };
-              byDataUrl.set(src, entry);
-              imgEntries.push(entry);
-            } catch (e) { continue; }
+          let rec = byDataUrl.get(src);
+          if (!rec) {
+            const blob = dataUrlToBlobSync(src);
+            if (!blob) continue;
+            rec = { id: `${bookId}:img_${seq++}`, blob, w: b.w || 0, h: b.h || 0 };
+            byDataUrl.set(src, rec);
+            imageEntries.push(rec);
           }
-          b.imgId = entry.id;
+          b.imgId = rec.id;
+          b.w = b.w || rec.w;
+          b.h = b.h || rec.h;
           delete b.src;
-          b.w = b.w || entry.w;
-          b.h = b.h || entry.h;
-        }
-        if (imgEntries.length && db.objectStoreNames.contains(BOOK_IMAGES_STORE)) {
-          const txImg = db.transaction(BOOK_IMAGES_STORE, 'readwrite');
-          const stImg = txImg.objectStore(BOOK_IMAGES_STORE);
-          imgEntries.forEach(e => stImg.put(e));
-          await idbTxDone(txImg).catch(() => {});
         }
       }
 
-      const mergedBase = { ...(old || {}), ...(existingMeta || {}), id: old.id };
-      // 进度/书签以旧记录与已有元数据中 updatedAt 较新者为准（通常 existingMeta 更新）
-      const mergedMeta = bookToMeta(mergedBase, {
-        hasFile: fileBytes ? true : Boolean(existingMeta && existingMeta.hasFile),
-        fileSize: fileBytes ? (fileBytes.byteLength || fileBytes.size || 0) : (existingMeta && existingMeta.fileSize) || 0,
-        hasBlocks: rawBlocks ? rawBlocks.length > 0 : Boolean(existingMeta && existingMeta.hasBlocks)
+      const stores = [BOOK_META_STORE, 'books', BOOK_BLOCKS_STORE, BOOK_IMAGES_STORE].filter(s => db.objectStoreNames.contains(s));
+      // 事务需包含旧记录所在库的所有相关 store：我们在一个事务里原子完成拆分与清理
+      await new Promise(resolve => {
+        try {
+          const tx = db.transaction(stores, 'readwrite');
+          tx.objectStore(BOOK_META_STORE).put(meta);
+          if (hasFile && stores.includes('books')) {
+            tx.objectStore('books').put({ id: bookId, fileBytes: old.fileBytes, storageV: 'file-only' });
+          } else if (stores.includes('books')) {
+            tx.objectStore('books').put({ id: bookId, _migratedV3: true });
+          }
+          if (rawBlocks && stores.includes(BOOK_BLOCKS_STORE)) {
+            tx.objectStore(BOOK_BLOCKS_STORE).put({ id: bookId, rawBlocks, toc: meta.toc || [], parseVer: meta.parseVer || PARSE_VERSION, updatedAt: Date.now() });
+          }
+          if (imageEntries.length && stores.includes(BOOK_IMAGES_STORE)) {
+            const stImg = tx.objectStore(BOOK_IMAGES_STORE);
+            imageEntries.forEach(e => stImg.put(e));
+          }
+          tx.oncomplete = resolve;
+          tx.onerror = tx.onabort = resolve;
+        } catch (e) { resolve(); }
       });
-      const stores = [BOOK_META_STORE];
-      if (fileBytes) stores.push('books');
-      if (rawBlocks) stores.push(BOOK_BLOCKS_STORE);
-      const tx = db.transaction(stores, 'readwrite');
-      tx.objectStore(BOOK_META_STORE).put(mergedMeta);
-      if (fileBytes) tx.objectStore('books').put({ id: old.id, fileBytes });
-      if (rawBlocks) tx.objectStore(BOOK_BLOCKS_STORE).put({ id: old.id, rawBlocks, toc: old.toc || [], parseVer: old.parseVer || PARSE_VERSION });
-      await idbTxDone(tx).catch(() => {});
-      return mergedMeta;
+
+      meta.hasFile = hasFile || Boolean(existingMeta && existingMeta.hasFile);
+      meta.hasBlocks = Boolean(rawBlocks && rawBlocks.length) || Boolean(existingMeta && existingMeta.hasBlocks);
+      // 同步内存书架上的元数据字段
+      const shelfItem = (state.books || []).find(m => m && m.id === bookId);
+      if (shelfItem && shelfItem !== bookId) Object.assign(shelfItem, meta, { hasFile: meta.hasFile, hasBlocks: meta.hasBlocks });
+      return meta;
     }
 
-    function optsNeedOverride(fileBytes, existingMeta) {
-      if (!fileBytes) return true;
-      if (existingMeta && existingMeta.hasFile === false) return true;
-      return false;
-    }
+    // 单本书懒迁移锁：保证同一本书的正文拆表只执行一次（并发点击/读取排队复用同一 Promise）
+    const singleBookMigrateLocks = new Map();
 
-    // 按需读取一本书的原文件 ArrayBuffer / Uint8Array（不常驻 state.books）
+    // 按需读取一本书的原文件 ArrayBuffer / Uint8Array（不常驻书架内存）
     async function loadBookFileBytesDB(bookId) {
       if (!bookId) return null;
       const db = await openDB();
@@ -1603,13 +1675,13 @@
       try {
         const rec = await idbReq(db.transaction('books', 'readonly').objectStore('books').get(bookId));
         if (!rec || rec._migratedV3) return null;
-        if (rec.fileBytes) return rec.fileBytes;
-        // 兼容极端情况：未被迁移标记但本身是完整旧记录
-        return rec.fileBytes || null;
+        return hasNonEmptyBytes(rec.fileBytes) ? rec.fileBytes : null;
       } catch (e) { return null; }
     }
 
-    // 按需加载一本书的正文（rawBlocks + toc + parseVer）并挂载图片 Blob URL 到运行池
+    // 按需加载一本书的正文（rawBlocks + toc + parseVer）并挂载图片 URL 到运行池。
+    // 若该书仍是旧版混存整包记录（books 表里有 rawBlocks 而 bookBlocks 里没有），只拆这一本：
+    // 立即返回可渲染的正文（图片先用原 base64 src 立即可读），并在后台把图片抽成 Blob 存 bookImages、正文剥净 src 后落库。
     async function loadBookContentDB(bookOrMeta) {
       if (!bookOrMeta || !bookOrMeta.id) return null;
       const bookId = bookOrMeta.id;
@@ -1619,17 +1691,39 @@
       if (db.objectStoreNames.contains(BOOK_BLOCKS_STORE)) {
         try { rec = await idbReq(db.transaction(BOOK_BLOCKS_STORE, 'readonly').objectStore(BOOK_BLOCKS_STORE).get(bookId)); } catch (e) {}
       }
-      // 尚未拆表迁移过的旧记录兜底：直接从旧 books 表读并迁移
+
       if (!rec) {
         const legacy = await loadLegacyFullRecordIfAny(db, bookId);
         if (legacy) {
-          await migrateLegacyBookRecord(db, legacy, await loadBookMetaDB(bookId));
-          rec = await idbReq(db.transaction(BOOK_BLOCKS_STORE, 'readonly').objectStore(BOOK_BLOCKS_STORE).get(bookId)).catch(() => null);
-          if (!bookOrMeta.fileBytes && hasNonEmptyBytes(legacy.fileBytes)) bookOrMeta.fileBytes = legacy.fileBytes;
-          if (rec) {
-            // 迁移后旧表清成大标记，只保留新的 bookBlocks 与 fileBytes
-            // fileBytes 已在上方取到，调用方用完即可释放
+          // 先立即拿到正文快照用于首屏阅读（图片保留原 base64 src 立即可显示），再后台完成该书的 Blob 拆分落库。
+          const snapBlocks = legacy.rawBlocks.slice();
+          if (!singleBookMigrateLocks.has(bookId)) {
+            singleBookMigrateLocks.set(bookId, (async () => {
+              try {
+                await migrateSingleLegacyBookRecord(db, bookId, legacy, await loadBookMetaDB(bookId));
+              } finally {
+                singleBookMigrateLocks.delete(bookId);
+              }
+            })());
           }
+          rec = { rawBlocks: snapBlocks, toc: legacy.toc, parseVer: legacy.parseVer };
+          // 后台拆分完成后，把内存里图片的 base64 src 替换为更轻量的 blob: URL（不打扰当前排版：宽高比早已确定）
+          singleBookMigrateLocks.get(bookId).then(async () => {
+            try {
+              const cleanRec = await idbReq(db.transaction(BOOK_BLOCKS_STORE, 'readonly').objectStore(BOOK_BLOCKS_STORE).get(bookId));
+              if (!cleanRec || !Array.isArray(cleanRec.rawBlocks)) return;
+              const byBi = new Map(cleanRec.rawBlocks.filter(b => b && b.type === 'img' && b.imgId).map(b => [b._bi, b.imgId]));
+              await loadBookImagesIntoPool(bookId, cleanRec.rawBlocks);
+              const pool = getBookImagePool(bookId);
+              for (const b of snapBlocks) {
+                if (b && b.type === 'img' && byBi.has(b._bi)) {
+                  const u = pool.urls.get(byBi.get(b._bi));
+                  if (u) b.src = u;
+                  b.imgId = byBi.get(b._bi);
+                }
+              }
+            } catch (e) {}
+          }).catch(() => {});
         }
       }
 
@@ -1639,7 +1733,6 @@
         if (rec.parseVer) bookOrMeta.parseVer = rec.parseVer;
         bookOrMeta.hasBlocks = rec.rawBlocks.length > 0;
         await loadBookImagesIntoPool(bookId, rec.rawBlocks);
-        // 把 bookId 注入渲染时查找图片 URL 的上下文（仅当前书需要）
         return bookOrMeta;
       }
       return bookOrMeta;
@@ -1649,7 +1742,7 @@
       if (!db.objectStoreNames.contains('books')) return null;
       try {
         const rec = await idbReq(db.transaction('books', 'readonly').objectStore('books').get(bookId));
-        if (rec && Array.isArray(rec.rawBlocks) && rec.rawBlocks.length) return rec;
+        if (rec && !rec._migratedV3 && Array.isArray(rec.rawBlocks) && rec.rawBlocks.length) return rec;
       } catch (e) {}
       return null;
     }
@@ -5793,10 +5886,16 @@
       if (!book || !Array.isArray(book.rawBlocks)) return false;
       return book.rawBlocks.some(b => {
         if (!b || b.type !== 'img' || b.dead) return false;
-        // 新架构：有 imgId 且非死图即为有效引用（src 为空表示图片在 Blob 池，src 为 blob: 表示已挂载）
-        if (b.imgId) return false;
         const src = String(b.src || '');
-        return src === '' || src.startsWith('blob:') || src === '';
+        if (src.startsWith('data:image/')) return false; // 内嵌 base64 图片永远有效
+        if (src.startsWith('blob:')) {
+          // 运行中的 blob: URL 若已在 URL 池里登记则有效，否则视为失效残留
+          const pool = getBookImagePool(book.id);
+          for (const u of pool.urls.values()) if (u === src) return false;
+          return true;
+        }
+        if (b.imgId) return false; // 有 imgId 可从 Blob 池解析
+        return true; // 既无有效 src 也无 imgId 才视为坏图
       });
     }
 
@@ -6768,7 +6867,9 @@
         return false;
       };
 
-      if (!Array.isArray(book.rawBlocks) || !book.rawBlocks.length || (book.parseVer || 0) < PARSE_VERSION || !Array.isArray(book.toc)) {
+      // 关键：只有本地完全没有正文块（云端占位/缓存被清空）且本地存有原文件时，才从原文件重新解析。
+      // 已有正文块（包括旧版 parseVer 较低的书）直接用于阅读，绝不为了升版本号整本重新解压 EPUB（大书会卡数秒~数十秒）。
+      if (!Array.isArray(book.rawBlocks) || !book.rawBlocks.length) {
         const hasFb = await ensureFileBytesLoaded();
         if (openToken !== readerOpenGeneration) return;
         if (hasFb) {
@@ -6791,11 +6892,17 @@
         }
       }
       if (openToken !== readerOpenGeneration) return;
+      // 确保已有正文的书也有目录数组，并标记已可用当前版本排版（不影响内容）
+      if (!Array.isArray(book.toc)) book.toc = book.toc || [];
+      if (book.parseVer == null) book.parseVer = PARSE_VERSION;
 
-      const healed = await healStaleImages(book);
-      if (openToken !== readerOpenGeneration) return;
-      if (healed) showToast('已修复本书图片显示');
-      // healStaleImages 若读取了原文件，也用完即释放内存引用
+      // 图片损坏自愈仅在有真实坏图引用时才触发；正常的 data: / blob: / imgId 图片直接通过
+      if (hasStaleImageBlock(book)) {
+        const healed = await healStaleImages(book);
+        if (openToken !== readerOpenGeneration) return;
+        if (healed) showToast('已修复本书图片显示');
+      }
+      // 释放可能临时读取的原文件引用，不常驻内存
       book.fileBytes = null;
 
       // 占位书且没有云端路径 —— 提示移除
@@ -8487,9 +8594,16 @@
       bindImageFallback();
       setupImageLightbox();
       loadPrefs();
-      // 启动只读轻量元数据（booksMeta），不把任何书的 fileBytes 或正文读入内存。
-      // 旧版数据若尚未迁移，后台低优先级逐本迁移（先让书架立即显示）。
-      state.books = await loadAllBooksMetaDB();
+      // 启动一次性就绪全部首页数据：书籍元数据、笔记、本地字体并行加载，一次拿齐后一次性渲染首页。
+      // 绝不逐本渐进弹出。旧版未迁移的书也只在提取首页元数据阶段并发取齐（正文与原文件留到点开该书时再拆）。
+      const [booksMeta, notesAll, fontsAll] = await Promise.all([
+        loadAllBooksMetaDB(),
+        loadAllNotesDB(),
+        loadAllLocalFonts()
+      ]);
+      state.books = booksMeta;
+      state.notes = notesAll || [];
+      bumpNoteIndexVersion();
       mergeQuickProgress(state.books);
       // 请求浏览器持久化存储授权，降低大书本地缓存被系统自动清理的概率（纯本地能力，不联网）
       try {
@@ -8497,9 +8611,8 @@
           navigator.storage.persist().catch(() => {});
         }
       } catch (e) {}
-      state.notes = await loadAllNotesDB(); bumpNoteIndexVersion();
 
-      state.localFonts = await loadAllLocalFonts();
+      state.localFonts = fontsAll || [];
       state.localFonts.forEach(rec => {
         state.fontMap[rec.id] = `'${rec.family}', 'PingFang SC', 'Microsoft YaHei', sans-serif`;
         registerLocalFontFace(rec);
@@ -8568,13 +8681,9 @@
       });
 
       renderShelves();
-      renderLibrary();
+      renderLibrary(); // 首页一次性完整渲染，无后台逐本弹出、无二次重绘
       renderColorSwatches();
       updateStorageUsageDisplay();
-      // 后台空闲时逐本迁移旧版混存的大书记录（只取 key 列表，逐本拆分，不阻塞启动）
-      const kickMigration = () => { ensureLegacyBooksMigratedInBackground().catch(() => {}); };
-      if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(kickMigration, { timeout: 1500 });
-      else setTimeout(kickMigration, 600);
       renderFontOptions();
       applyThemeColors();
       applyLayoutStyles();
