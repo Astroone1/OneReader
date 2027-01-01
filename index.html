@@ -760,7 +760,9 @@
     // 之前直接跳过本块自身文字，导致整段丢失。现在先把本块行内文字单独成段，再处理子块。
     // v8：按 OPF 声明识别封面图片并标记 isCover，封面独占一页、按整页高度显示，
     // 不再套用正文插图的 45vh 限高（500px 左右的小封面在大屏上会显得很小）。
-    const PARSE_VERSION = 8;
+    // v9：插图统一以文件真实像素尺寸（naturalWidth/naturalHeight）为准，不再盲信 HTML width/height 属性，
+    // 并让插图限高与页内容区高度一致，修复多图页面下边界溢出。
+    const PARSE_VERSION = 9;
 
     // 极轻量进度表（避免每次翻页或改设置都把整本几十 MB 的书重写进 IndexedDB）
     function saveQuickProgress(book) {
@@ -4253,9 +4255,17 @@
         if (!src) return Promise.resolve(null);
         if (dimCache.has(src)) return dimCache.get(src);
         const pr = new Promise(res => {
+          let done = false;
           const im = new Image();
-          im.onload = () => res({ w: im.naturalWidth || 0, h: im.naturalHeight || 0 });
-          im.onerror = () => res(null);
+          const finish = val => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            res(val);
+          };
+          const timer = setTimeout(() => finish(null), 8000);
+          im.onload = () => finish({ w: im.naturalWidth || 0, h: im.naturalHeight || 0 });
+          im.onerror = () => finish(null);
           im.src = src;
         });
         dimCache.set(src, pr);
@@ -4779,7 +4789,7 @@
           const bi = rawBlocks.length;
           // 封面图单独成页并按整页高度显示（见 imgBlockHtml / repaginate 的 isCover 分支）
           const isCover = Boolean(coverSrc) && src === coverSrc && !rawBlocks.some(b => b.type === 'img' && b.isCover);
-          rawBlocks.push({ _bi: bi, type: 'img', src, alt: alt || '', w: Number(w) || 0, h: Number(h) || 0, forceNewPage: newPage || isCover, isCover });
+          rawBlocks.push({ _bi: bi, type: 'img', src, alt: alt || '', w: Number(w) || 0, h: Number(h) || 0, dimVerified: false, forceNewPage: newPage || isCover, isCover });
           bindBlockAnchors(bi);
         };
 
@@ -4882,15 +4892,21 @@
         firstSpineFile = false;
       }
 
-      for (const b of rawBlocks) {
-        if (b.type !== 'img') continue;
-        const usable = typeof b.src === 'string' && b.src.startsWith('data:image/');
-        if (!usable) { b.dead = true; continue; }
-        if (b.w > 0 && b.h > 0) continue;
-        const dim = await getImageSize(b.src);
-        if (dim && dim.w > 0 && dim.h > 0) { b.w = dim.w; b.h = dim.h; }
-        else b.dead = true;
-      }
+      // 统一读取图片自身的真实像素尺寸，而不是直接用 HTML width/height 属性当作原图尺寸：
+      // EPUB 中 width/height 常只是排版缩放值，甚至横竖比例与原图不符；一旦按错误比例预估高度，
+      // 图片按自然比例显示后就会比预估高出一截，把页尾顶出边界。
+      const dimImgBlocks = rawBlocks.filter(b => b.type === 'img' && !b.dead);
+      let dimCursor = 0;
+      await Promise.all(Array.from({ length: Math.min(8, dimImgBlocks.length) }, async () => {
+        while (dimCursor < dimImgBlocks.length) {
+          const b = dimImgBlocks[dimCursor++];
+          const usable = typeof b.src === 'string' && b.src.startsWith('data:image/');
+          if (!usable) { b.dead = true; continue; }
+          const dim = await getImageSize(b.src);
+          if (dim && dim.w > 0 && dim.h > 0) { b.w = dim.w; b.h = dim.h; b.dimVerified = true; }
+          else { b.dead = true; }
+        }
+      }));
 
       if (!rawBlocks.length) rawBlocks.push({ _bi: 0, type: 'p', text: `《${fallbackTitle}》已载入。` });
 
@@ -5952,6 +5968,15 @@
         leftWrap.scrollTop = 0;
       }
 
+      // 页内插图的最大高度基准：与分页器使用的 availH 同源，保证分页测量与真实页面渲染使用同一个限高。
+      if (!isScroll) {
+        const leafCs = getComputedStyle(leftLeaf);
+        const leafAvailH = leftLeaf.clientHeight - (parseFloat(leafCs.paddingTop) || 0) - (parseFloat(leafCs.paddingBottom) || 0);
+        if (leafAvailH > 100) {
+          root.style.setProperty('--reader-fig-max-h', (leafAvailH * 0.45).toFixed(2) + 'px');
+        }
+      }
+
       document.querySelectorAll('.view-mode-btn').forEach(b => {
         const on = b.dataset.mode === c.viewMode;
         b.className = `view-mode-btn py-2 rounded-xl border text-sm cursor-pointer transition ${on ? 'bg-[#484848] text-white border-[#484848]' : 'bg-white text-neutral-600 border-neutral-200'}`;
@@ -5962,6 +5987,11 @@
       const alt = esc(item.alt || '');
       const w = Number(item.w) || 0;
       const h = Number(item.h) || 0;
+      // 分页模式下普通插图限高必须相对「页内容区高度」（--reader-fig-max-h 由排版逻辑写入 availH*0.45），
+      // 不能用 45vh（视口高度）：视口与页内容区相差上下页边距，大屏上每张触顶图片都会比预估高出几十像素，
+      // 一页多张图时下边界就会溢出到页码区。卷轴模式没有页高，继续沿用 45vh。
+      const isPaged = state.readerConfig.viewMode !== 'scroll';
+      const figMaxH = isPaged ? 'var(--reader-fig-max-h, 45vh)' : '45vh';
 
       // 封面：独占一页，按整页高度等比缩放（不套 45vh 的正文插图限高），
       // 否则 500px 左右的小封面在大屏上会按原始像素显示，显得很小。
@@ -5970,11 +6000,13 @@
         return `<div${biAttr} class="fig-wrap cover-figure flex items-center justify-center" style="height:100%;margin:0;"><img src="${esc(item.src)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${coverStyle}max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="sync" /></div>`;
       }
 
-      const ratio = (w > 0 && h > 0) ? `aspect-ratio:${w}/${h};` : '';
+      // 已知宽高比时，width 直接取 min(可用宽, 原始宽, 限高对应的宽)，并用 aspect-ratio 锁定比例、max-height 兜底。
+      // 这样无论图片是否已解码完成，浏览器算出的盒子高度都严格等于 min(availW*h/w, h, figMaxH)，
+      // 不会出现「分页时按预估高度放行、图片加载后实际更高而顶穿下边界」的情况。
       const sizeStyle = (w > 0 && h > 0)
-        ? `width:100%;max-width:min(100%, ${Math.round(w)}px);${ratio}`
-        : 'width:100%;';
-      return `<div${biAttr} class="fig-wrap flex justify-center" style="margin:0.75rem 0;"><img src="${esc(item.src)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${sizeStyle}height:auto;max-height:45vh;object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="sync" /></div>`;
+        ? `width:min(100%, ${Math.round(w)}px, calc(${figMaxH} * ${w} / ${h}));aspect-ratio:${w}/${h};height:auto;max-height:${figMaxH};`
+        : `width:100%;height:auto;max-height:${figMaxH};`;
+      return `<div${biAttr} class="fig-wrap flex justify-center" style="margin:0.75rem 0;"><img src="${esc(item.src)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${sizeStyle}object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="sync" /></div>`;
     }
 
     function blockHtml(item) {
@@ -6011,6 +6043,9 @@
         const t = e.target;
         if (!t || t.tagName !== 'IMG') return;
         if (t.id === 'image-lightbox-image') return;
+        // 测量区里的图片加载失败时不直接动 DOM（repaginate 可能正在同步读取高度），
+        // 交给分页器下一轮自然处理或本轮高度自然归零。
+        if (t.closest('#page-measure-box')) return;
         const wrap = t.closest('.fig-wrap');
         if (wrap) wrap.remove();
         else t.remove();
@@ -6215,6 +6250,62 @@
       const availW = Math.max(160, rawAvailW);
       const availH = Math.max(140, rawAvailH);
       const isDual = state.readerConfig.viewMode === 'dual';
+
+      // 统一页内插图限高基准：分页估算、测量 DOM、真实页面三者共用同一个 --reader-fig-max-h（页内容区高度的 45%）。
+      const figMaxH = Math.max(60, availH * 0.45);
+      document.documentElement.style.setProperty('--reader-fig-max-h', figMaxH.toFixed(2) + 'px');
+
+      // 兜底校正/补齐旧书缓存或超时漏读的图片真实像素尺寸：
+      // 只要 !b.dimVerified（如 IndexedDB 里存的老书可能存着 HTML width/height 缩放值），
+      // 就读取一次图片真实 naturalWidth/naturalHeight，校正后标记 dimVerified 并落盘一次，后续不再重复读。
+      // 必须在计算 contentSignature / layoutKey 之前完成：w/h 会影响分页断点并参与缓存指纹，
+      // 否则补全尺寸后指纹变化会导致刚算好的分页永远命中不了缓存。
+      const dimBackfillList = allBlocks.filter(b =>
+        b && b.type === 'img' && !b.dead &&
+        (!b.dimVerified || !(Number(b.w) > 0 && Number(b.h) > 0)) &&
+        typeof b.src === 'string' && b.src.length > 0
+      );
+      if (dimBackfillList.length) {
+        const loadImgDim = src => new Promise(resolve => {
+          let finished = false;
+          const im = new Image();
+          const done = val => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            resolve(val);
+          };
+          const timer = setTimeout(() => done(null), 5000);
+          im.onload = () => done({ w: im.naturalWidth || 0, h: im.naturalHeight || 0 });
+          im.onerror = () => done(null);
+          im.src = src;
+        });
+        let cursor = 0;
+        let changed = false;
+        await Promise.all(Array.from({ length: Math.min(8, dimBackfillList.length) }, async () => {
+          while (cursor < dimBackfillList.length) {
+            if (!paginationTasks.current(task)) return;
+            const b = dimBackfillList[cursor++];
+            const dim = await loadImgDim(b.src);
+            if (!paginationTasks.current(task)) return;
+            if (dim && dim.w > 0 && dim.h > 0) {
+              b.w = dim.w;
+              b.h = dim.h;
+              changed = true;
+            } else {
+              b.dead = true;
+              changed = true;
+            }
+          }
+        }));
+        if (!paginationTasks.current(task)) return false;
+        if (changed) {
+          contentSigCache.delete(allBlocks);
+          // 尺寸校正结果异步持久化（不写 pages 字段，避免覆盖当前正在生成的页面）
+          if (book.id) saveBookDB(book).catch(() => {});
+        }
+      }
+
       const fontSize = Number(state.readerConfig.fontSize) || 22;
       const lineH = fontSize * 1.72;
       const paraSpacing = Number(state.readerConfig.paraSpacing) || 0;
@@ -6236,7 +6327,7 @@
       // 分页缓存必须覆盖所有会改变断点的因素：可用宽高、单双页、字体状态及原书内容指纹。
       const contentSignature = getPaginationContentSignature(book);
       const layoutKey = [
-        'layout-v2', availW.toFixed(2), availH.toFixed(2), state.readerConfig.viewMode,
+        'layout-v3', availW.toFixed(2), availH.toFixed(2), state.readerConfig.viewMode,
         fontSize, letterSpacing, paraSpacing, fontFamily, fontLoadState,
         lineH.toFixed(2), blockMargin.toFixed(2), contentSignature
       ].join('|');
@@ -6335,14 +6426,32 @@
         const nodes = measureRow.children;
         const out = new Array(nodes.length);
         for (let i = 0; i < nodes.length; i++) {
+          const it = items[i];
+          if (it && it.type === 'img' && it.isCover) {
+            // 封面容器在真实页面里是 height:100%（相对页内容区），测量区没有固定父高，直接按整页高度记账
+            out[i] = { h: availH, mt: 0, mb: 0 };
+            continue;
+          }
           const rect = nodes[i].getBoundingClientRect();
+          const mcs = getComputedStyle(nodes[i]);
           out[i] = {
             h: rect.height,
-            mt: items[i] && items[i].type === 'heading' ? blockMargin : 0,
-            mb: paraSpacing
+            mt: parseFloat(mcs.marginTop) || 0,
+            mb: parseFloat(mcs.marginBottom) || 0
           };
         }
         return out;
+      };
+
+      // 纯公式兜底估算（仅用于图片尚未渲染出来等异常情况）：与 imgBlockHtml 的 CSS 规则严格对应。
+      const estimateImageGeo = b => {
+        if (b.isCover) return { h: availH, mt: 0, mb: 0 };
+        const w = Number(b.w) || 0;
+        const h = Number(b.h) || 0;
+        const shownH = (w > 0 && h > 0)
+          ? Math.min(figMaxH, h, (availW * h) / w)
+          : figMaxH;
+        return { h: shownH, mt: blockMargin, mb: blockMargin };
       };
 
       // 多桶 LRU geoCache：全屏/非全屏切换保留各自测量结果，避免来回切换全部重测。
@@ -6362,7 +6471,9 @@
         if (!b || typeof b !== 'object') return null;
         const hit = geoCache.get(b);
         if (!hit || hit.text !== b.text || hit.type !== b.type ||
-            hit.bold !== !!b.bold || hit.spans !== b.spans) return null;
+            hit.bold !== !!b.bold || hit.spans !== b.spans ||
+            hit.w !== (Number(b.w) || 0) || hit.h !== (Number(b.h) || 0) ||
+            hit.dead !== !!b.dead || hit.isCover !== !!b.isCover) return null;
         return hit.geo;
       };
       const writeCachedGeo = (b, geo) => {
@@ -6372,6 +6483,10 @@
           type: b.type,
           bold: !!b.bold,
           spans: b.spans,
+          w: Number(b.w) || 0,
+          h: Number(b.h) || 0,
+          dead: !!b.dead,
+          isCover: !!b.isCover,
           geo
         });
       };
@@ -6388,10 +6503,11 @@
         }
       }
 
-      // 仅测量当前待排范围缺失的文本块；按时间片预算让出主线程。
+      // 测量当前待排范围内缺失的块（含插图）：插图与正文一样走真实 DOM 测量，
+      // 确保边距、aspect-ratio 与 max-height 的计算结果和最终页面渲染完全一致。
       const missing = [];
       for (const b of blocks) {
-        if (!b || b.type === 'img' || readCachedGeo(b)) continue;
+        if (!b || (b.type === 'img' && b.dead) || readCachedGeo(b)) continue;
         missing.push(b);
       }
       const MEASURE_BATCH_SIZE = isBg ? 32 : 64;
@@ -6401,7 +6517,11 @@
         const batch = missing.slice(i, i + MEASURE_BATCH_SIZE);
         const geos = measureBlocks(batch);
         for (let j = 0; j < batch.length; j++) {
-          writeCachedGeo(batch[j], geos[j] || { h: lineH, mt: 0, mb: paraSpacing });
+          const b = batch[j];
+          const fallback = b.type === 'img'
+            ? estimateImageGeo(b)
+            : { h: lineH, mt: b.type === 'heading' ? blockMargin : 0, mb: paraSpacing };
+          writeCachedGeo(b, geos[j] || fallback);
         }
         if (i + batch.length < missing.length && (performance.now() - sliceStart >= SLICE_BUDGET_MS)) {
           if (!(await paginationTasks.yield(task, YIELD_PAUSE_MS))) return false;
@@ -6412,7 +6532,10 @@
       const getGeo = b => {
         const hit = readCachedGeo(b);
         if (hit) return hit;
-        const geo = measureBlocks([b])[0] || { h: lineH, mt: 0, mb: paraSpacing };
+        const fallback = b && b.type === 'img'
+          ? estimateImageGeo(b)
+          : { h: lineH, mt: b && b.type === 'heading' ? blockMargin : 0, mb: paraSpacing };
+        const geo = measureBlocks([b])[0] || fallback;
         writeCachedGeo(b, geo);
         return geo;
       };
@@ -6519,6 +6642,26 @@
             hi = mid - 1;
           }
         }
+
+        // 回校：Range 数行只是快速估算（行高四舍五入、字距/标点悬挂可能导致半行偏差），
+        // 最终选出的切点再用真实片段 DOM 复核一次高度，超出就二分回缩，保证拆出去的片段绝不会把页尾顶穿。
+        const exactFragmentHeight = cut => {
+          const geo = measureBlocks([paragraphFragment(b, 0, cut)])[0];
+          return geo && Number.isFinite(geo.h) ? geo.h : Infinity;
+        };
+        if (best >= 1 && exactFragmentHeight(best) > maxPx + 0.5) {
+          let lo2 = 0, hi2 = best;
+          best = 0;
+          while (lo2 <= hi2) {
+            const mid = (lo2 + hi2) >> 1;
+            if (exactFragmentHeight(mid) <= maxPx + 0.25) {
+              best = mid;
+              lo2 = mid + 1;
+            } else {
+              hi2 = mid - 1;
+            }
+          }
+        }
         return best;
       };
 
@@ -6537,6 +6680,23 @@
       let cur = [];
       let used = 0;
       let lastGeo = null;
+      const fragmentStack = [];
+
+      // 用与真实页面完全一致的外层容器与 .paged-leaf 首尾 margin 规则测量整页高度。
+      const measurePageHeight = items => {
+        if (!items.length) return 0;
+        measureRow.classList.add('paged-leaf');
+        measureRow.innerHTML = `<div style="font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;">${items.map(blockHtml).join('')}</div>`;
+        const inner = measureRow.firstElementChild;
+        // 以 inner 的顶部（含首个子元素折叠后的位置）到最后一个可见子元素底边的距离为准。
+        // :last-child 的 margin-bottom 已被 CSS 抹掉，因此该值就是真实页面上内容占据的高度。
+        let bottom = inner.getBoundingClientRect().height;
+        if (inner.lastElementChild) {
+          bottom = inner.lastElementChild.getBoundingClientRect().bottom - inner.getBoundingClientRect().top;
+        }
+        measureRow.classList.remove('paged-leaf');
+        return bottom;
+      };
 
       const flush = () => {
         if (!cur.length) return;
@@ -6569,7 +6729,6 @@
       };
 
       let sourceIndex = 0;
-      const fragmentStack = [];
       let guard = 0;
       sliceStart = performance.now();
 
@@ -6584,19 +6743,20 @@
         if (b.forceNewPage) forceChapterStart();
         if (b.type === 'img' && b.dead) continue;
 
-        let geo;
-        if (b.type === 'img') {
-          if (b.isCover) {
-            geo = { h: availH, mt: 0, mb: 0 };
-          } else {
-            const w = Number(b.w) || availW * 0.8;
-            const h = Number(b.h) || availH * 0.4;
-            const scale = Math.min(1, availW / Math.max(1, w));
-            const shown = Math.min(availH * 0.45, h * scale);
-            geo = { h: shown, mt: blockMargin, mb: blockMargin };
+        const geo = getGeo(b);
+
+        // 插图块不参与拆段：在已有内容的页面上，直接用真实页面同款 DOM 结构整页试排一次，
+        // 精确包含兄弟元素 margin 折叠、首尾 margin 抹除和 aspect-ratio 限高后的实际高度。
+        // 放得下才放入当前页，放不下就纯封页换到新页开头（不改变块顺序、不丢内容）。
+        if (b.type === 'img' && !b.isCover && cur.length) {
+          const pageH = measurePageHeight(cur.concat(b));
+          if (pageH <= availH + 0.5) {
+            place(b, geo);
+            continue;
           }
-        } else {
-          geo = getGeo(b);
+          flush();
+          place(b, geo);
+          continue;
         }
 
         let pos = placement(geo);
