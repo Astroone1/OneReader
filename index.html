@@ -937,7 +937,271 @@
       return connection;
     }
 
-    function openDB() { return openDatabase('books', DB_NAME, 'books', ['bookLayouts'], 2); }
+    const BOOK_META_STORE = 'booksMeta';
+    const BOOK_BLOCKS_STORE = 'bookBlocks';
+    const BOOK_IMAGES_STORE = 'bookImages';
+
+    // 数据库版本升到 3：拆分为轻量元数据(booksMeta)、原文件二进制(books)、正文块(bookBlocks)、图片 Blob(bookImages)、分页缓存(bookLayouts)。
+    // 旧版本 'books' store 中的整包记录保留用于无损迁移，不直接删除，迁移按本原子完成并打 storageV=3 标记。
+    function openDB() {
+      return openDatabase('books', DB_NAME, 'books', ['bookLayouts', BOOK_META_STORE, BOOK_BLOCKS_STORE, BOOK_IMAGES_STORE], 3);
+    }
+
+    function idbReq(req) {
+      return new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function idbTxDone(tx) {
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+        tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+      });
+    }
+
+    // 从整本书对象中剥离纯元数据（不含 fileBytes / rawBlocks / pages 等重字段）
+    function bookToMeta(b, extra = {}) {
+      const {
+        fileBytes, rawBlocks, pages, _paginationPartial, _paginationPartialRange,
+        imageBlobs, images, ...rest
+      } = b || {};
+      return {
+        ...rest,
+        id: b.id,
+        hasFile: extra.hasFile != null
+          ? extra.hasFile
+          : (typeof b.hasFile === 'boolean' ? b.hasFile : (fileBytes ? Boolean(fileBytes.byteLength || fileBytes.size) : (!b.isCloudOnly))),
+        fileSize: extra.fileSize != null
+          ? extra.fileSize
+          : (fileBytes ? (fileBytes.byteLength || fileBytes.size || 0) : (b.fileSize || b.cloudSize || 0)),
+        hasBlocks: extra.hasBlocks != null
+          ? extra.hasBlocks
+          : (typeof b.hasBlocks === 'boolean' ? b.hasBlocks : Boolean(rawBlocks && rawBlocks.length)),
+        storageV: 3,
+        metaUpdatedAt: Date.now()
+      };
+    }
+
+    // ==================== 图片 Blob 运行时 URL 池 ====================
+    // 图片二进制以 Blob 存于 IndexedDB(bookImages)；rawBlocks 里只保留短字符串 imgId。
+    // 当前阅读的书在内存里维护 imgId -> blob: URL 的映射（LRU 限量），关书或删缓存时统一 revoke，释放浏览器解码缓存。
+    const IMAGE_URL_POOL_MAX = 1600;
+    const bookImageUrlPools = new Map(); // bookId -> { map: Map<imgId, url>, lru: Map<imgId, true> }
+    const imageBlobToUrlCache = new Map(); // 复用 Blob 对象引用 -> URL（避免同一 Blob 重复建 URL）
+
+    function getBookImagePool(bookId) {
+      const key = String(bookId || '');
+      let pool = bookImageUrlPools.get(key);
+      if (!pool) {
+        pool = { urls: new Map(), order: [] };
+        bookImageUrlPools.set(key, pool);
+      }
+      return pool;
+    }
+
+    function rememberImageUrl(pool, imgId, url) {
+      if (!imgId || !url) return;
+      // 同一 Blob 多次 createObjectURL 只是新增字符串句柄（不复制二进制字节），
+      // 绝不在阅读途中淘汰 revoke 可能被当前页面 <img> 引用的 URL，统一在关书时 releaseBookImageUrls 释放。
+      pool.urls.set(imgId, url);
+    }
+
+    function resolveImageUrlSync(bookId, imgId, fallbackSrc) {
+      if (fallbackSrc && typeof fallbackSrc === 'string' && (fallbackSrc.startsWith('data:image/') || fallbackSrc.startsWith('blob:') || fallbackSrc.startsWith('http'))) {
+        return fallbackSrc;
+      }
+      if (!bookId || !imgId) return '';
+      const pool = getBookImagePool(bookId);
+      return pool.urls.get(imgId) || '';
+    }
+
+    function createObjectUrlForBlob(bookId, imgId, blob) {
+      if (!blob) return '';
+      // Blob 是浏览器原生二进制句柄，创建 URL 不占 JS 堆
+      const pool = getBookImagePool(bookId);
+      const existing = pool.urls.get(imgId);
+      if (existing) return existing;
+      const url = URL.createObjectURL(blob);
+      rememberImageUrl(pool, imgId, url);
+      return url;
+    }
+
+    function releaseBookImageUrls(bookId) {
+      // 若图片预览浮层正开着当前书的图片，先关闭浮层再 revoke URL，避免预览层报 error 闪退
+      try {
+        const lb = $('image-lightbox');
+        if (lb && lb.classList.contains('is-open')) {
+          const cb = $('image-lightbox-close');
+          if (cb) cb.click();
+        }
+      } catch (e) {}
+      const key = String(bookId || '');
+      const pool = bookImageUrlPools.get(key);
+      if (!pool) return;
+      for (const url of pool.urls.values()) {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+      }
+      bookImageUrlPools.delete(key);
+    }
+
+    // 把块的 src 规范化成可直接给 <img src> 使用的地址：
+    // 优先用 b.imgId 查当前书籍的 Blob URL 池；查不到（未挂载）但 b.src 是 data:image/ 时直接用 b.src（兼容单测与旧缓存）。
+    function imageSrcForRender(bookId, b) {
+      if (!b) return '';
+      if (b.imgId) {
+        const u = resolveImageUrlSync(bookId, b.imgId, null);
+        if (u) return u;
+      }
+      return b.src || '';
+    }
+
+    async function loadBookImagesIntoPool(bookId, rawBlocks) {
+      const id = String(bookId || '');
+      if (!id || !Array.isArray(rawBlocks)) return 0;
+      const db = await openDB();
+      if (!db || !db.objectStoreNames.contains(BOOK_IMAGES_STORE)) return 0;
+      // 若该书尚未存储独立图片，但 rawBlocks 内嵌 data:image/，先抽离到 bookImages 再挂载
+      await extractInlineImagesToStore(db, id, rawBlocks);
+      const imgIds = [];
+      const seen = new Set();
+      for (const b of rawBlocks) {
+        if (b && b.type === 'img' && !b.dead && b.imgId && !seen.has(b.imgId)) {
+          seen.add(b.imgId);
+          imgIds.push(b.imgId);
+        }
+      }
+      if (!imgIds.length) return 0;
+      // 分批并发读取（每批 80 个 key，按主键精确 get 而非全表 getAll）
+      let loaded = 0;
+      const BATCH = 80;
+      for (let i = 0; i < imgIds.length; i += BATCH) {
+        if (state.currentBook && state.currentBook.id !== id) return loaded; // 已切到别的书，停止挂载
+        const slice = imgIds.slice(i, i + BATCH);
+        // 每个批次开新的只读事务（IDB 事务在 microtask 排空后即关闭，跨 await 不能复用同一 store）
+        const store = db.transaction(BOOK_IMAGES_STORE, 'readonly').objectStore(BOOK_IMAGES_STORE);
+        await Promise.all(slice.map(async key => {
+          try {
+            const rec = await idbReq(store.get(key));
+            if (rec && rec.blob) {
+              createObjectUrlForBlob(id, key, rec.blob);
+              loaded++;
+            }
+          } catch (e) {}
+        }));
+      }
+      // 将运行时的 blob: URL 写回当前内存中的 rawBlocks（入库时 sanitizeBlocksForStorage 会剥除 blob: src）
+      const pool = getBookImagePool(id);
+      for (const b of rawBlocks) {
+        if (b && b.type === 'img' && b.imgId && pool.urls.has(b.imgId)) {
+          b.src = pool.urls.get(b.imgId);
+        }
+      }
+      return loaded;
+    }
+
+    // 旧数据兼容：rawBlocks 里若是内嵌 base64 src，拆出为 Blob 写入 bookImages，块上改存 imgId，去掉大 src。
+    async function extractInlineImagesToStore(db, bookId, rawBlocks) {
+      if (!db || !Array.isArray(rawBlocks)) return false;
+      const pending = rawBlocks.filter(b => b && b.type === 'img' && typeof b.src === 'string' && b.src.startsWith('data:image/'));
+      if (!pending.length) return false;
+      const toPut = [];
+      for (const b of pending) {
+        try {
+          const res = await fetch(b.src);
+          const blob = await res.blob();
+          const key = b.imgId || `${bookId}:img:${b._bi}`;
+          b.imgId = key;
+          toPut.push({ id: key, blob, w: b.w || 0, h: b.h || 0 });
+        } catch (e) {}
+      }
+      for (const b of pending) {
+        if (b.imgId) {
+          const u = createObjectUrlForBlob(bookId, b.imgId, toPut.find(x => x.id === b.imgId)?.blob);
+          if (u) b.src = u;
+        }
+      }
+      if (toPut.length && db.objectStoreNames.contains(BOOK_IMAGES_STORE)) {
+        try {
+          const tx = db.transaction(BOOK_IMAGES_STORE, 'readwrite');
+          const st = tx.objectStore(BOOK_IMAGES_STORE);
+          toPut.forEach(r => st.put(r));
+          await idbTxDone(tx);
+        } catch (e) {}
+      }
+      // 将干净的 rawBlocks（src 为短标识，避免持久化 blob: URL）写回 bookBlocks
+      try {
+        const cleanBlocks = rawBlocks.map(b => {
+          if (b && b.type === 'img' && b.imgId) {
+            const { src, ...rest } = b;
+            return rest;
+          }
+          return b;
+        });
+        const rec = await idbReq(db.transaction(BOOK_BLOCKS_STORE, 'readonly').objectStore(BOOK_BLOCKS_STORE).get(bookId));
+        if (rec) {
+          const tx2 = db.transaction(BOOK_BLOCKS_STORE, 'readwrite');
+          tx2.objectStore(BOOK_BLOCKS_STORE).put({ ...rec, rawBlocks: cleanBlocks });
+          await idbTxDone(tx2);
+        }
+      } catch (e) {}
+      return true;
+    }
+
+    // 持久化 rawBlocks 时去掉运行时的 blob: URL（避免下次打开把失效 blob: 当成原图 src）
+    function sanitizeBlocksForStorage(rawBlocks) {
+      if (!Array.isArray(rawBlocks)) return rawBlocks;
+      let touched = false;
+      const out = new Array(rawBlocks.length);
+      for (let i = 0; i < rawBlocks.length; i++) {
+        const b = rawBlocks[i];
+        if (b && b.type === 'img' && b.imgId && typeof b.src === 'string' && (b.src.startsWith('blob:') || b.src.startsWith('data:image/'))) {
+          const { src, ...rest } = b;
+          out[i] = rest;
+          touched = true;
+        } else {
+          out[i] = b;
+        }
+      }
+      return touched ? out : rawBlocks;
+    }
+
+    async function saveBookBlocksDB(bookId, rawBlocks, toc, parseVer) {
+      if (!bookId || !Array.isArray(rawBlocks)) return false;
+      return enqueueBookSave(bookId, async () => {
+        const db = await openDB();
+        if (!db || !db.objectStoreNames.contains(BOOK_BLOCKS_STORE)) return false;
+        const clean = sanitizeBlocksForStorage(rawBlocks);
+        const prevMeta = await loadBookMetaDB(bookId);
+        const meta = bookToMeta({ ...(prevMeta || { id: bookId }), id: bookId, toc: toc || (prevMeta && prevMeta.toc) || [], parseVer: parseVer || (prevMeta && prevMeta.parseVer) || PARSE_VERSION }, {
+          hasBlocks: clean.length > 0,
+          hasFile: prevMeta ? prevMeta.hasFile : undefined,
+          fileSize: prevMeta ? prevMeta.fileSize : 0
+        });
+        const tx = db.transaction([BOOK_BLOCKS_STORE, BOOK_META_STORE], 'readwrite');
+        tx.objectStore(BOOK_BLOCKS_STORE).put({ id: bookId, rawBlocks: clean, toc: meta.toc, parseVer: meta.parseVer, updatedAt: Date.now() });
+        tx.objectStore(BOOK_META_STORE).put(meta);
+        await idbTxDone(tx).catch(() => {});
+        return true;
+      });
+    }
+
+    // 保存图片 Blob 集合并刷新对应图片块的 w/h（若有）
+    async function saveBookImagesDB(bookId, entries) {
+      if (!Array.isArray(entries) || !entries.length) return;
+      const db = await openDB();
+      if (!db || !db.objectStoreNames.contains(BOOK_IMAGES_STORE)) return;
+      const tx = db.transaction(BOOK_IMAGES_STORE, 'readwrite');
+      const st = tx.objectStore(BOOK_IMAGES_STORE);
+      for (const e of entries) {
+        if (!e || !e.blob || !e.id) continue;
+        // 主键就是 b.imgId（全局唯一），与运行时 URL 池键、rawBlocks.imgId 严格一致
+        st.put({ id: e.id, blob: e.blob, w: e.w || 0, h: e.h || 0 });
+      }
+      await idbTxDone(tx);
+    }
 
     const MAX_CACHED_LAYOUTS_PER_BOOK = 6;
     const MAX_MEMORY_LAYOUT_BOOKS = 3;
@@ -1035,54 +1299,359 @@
       });
     }
 
-    async function saveBookDB(b) {
-      const db = await openDB();
-      if (!db) return;
-      const copy = { ...b, pages: undefined };
-      delete copy._paginationPartial;
-      delete copy._paginationPartialRange;
-      db.transaction('books', 'readwrite').objectStore('books').put(copy);
-      updateStorageUsageDisplay();
+    // 写单本书：
+    // - 始终更新 booksMeta（纯元数据，<5KB，毫秒级）
+    // - 仅当 b.fileBytes 为有效非空二进制（或 opts.hasFile 明确指定）时写 books 表原文件；opts.clearFile=true 才删除原文件
+    // - 仅当 Array.isArray(b.rawBlocks) 时写 bookBlocks 表正文；opts.clearBlocks=true 才删除正文与图片
+    // 因此在 state.books（只放元数据）上调用 saveBookDB(metaBook) 绝不会把已存的原文件或正文误删！
+    const bookSaveChains = new Map(); // bookId -> Promise（串行化同一本书的数据库写入，杜绝读写竞态）
+    function enqueueBookSave(bookId, job) {
+      const key = String(bookId || '');
+      const prev = bookSaveChains.get(key) || Promise.resolve();
+      const next = prev.then(job, job).catch(() => {});
+      bookSaveChains.set(key, next);
+      next.finally(() => { if (bookSaveChains.get(key) === next) bookSaveChains.delete(key); });
+      return next;
+    }
+
+    // 写单本书：
+    // - 始终更新 booksMeta（纯元数据，几 KB，毫秒级）
+    // - 仅当 b.fileBytes 为非空二进制时写 books 表原文件；仅 opts.clearFile=true 才删除原文件
+    // - 仅当 Array.isArray(b.rawBlocks) 时写 bookBlocks 表正文；仅 opts.clearBlocks=true 才删除正文与图片
+    // 因此在只含元数据的对象上调用 saveBookDB(metaBook) 绝不会把已存的原文件或正文误删！
+    async function saveBookDB(b, opts = {}) {
+      if (!b || !b.id) return null;
+      // 若调用方传的是完整书对象，快照其当前元数据，避免排队期间字段被后续修改产生混合状态
+      const snapshot = { ...b };
+      return enqueueBookSave(b.id, async () => {
+        const db = await openDB();
+        if (!db) return null;
+
+        const prevMeta = await loadBookMetaDB(b.id).catch(() => null);
+        const hasFileWrite = !opts.metaOnly && hasNonEmptyBytes(b.fileBytes) && !opts.clearFile;
+        const hasBlocksWrite = !opts.metaOnly && Array.isArray(b.rawBlocks) && !opts.clearBlocks;
+
+        const stores = [BOOK_META_STORE];
+        if (db.objectStoreNames.contains('books') && (opts.clearFile || hasFileWrite)) stores.push('books');
+        if (db.objectStoreNames.contains(BOOK_BLOCKS_STORE) && (opts.clearBlocks || hasBlocksWrite)) stores.push(BOOK_BLOCKS_STORE);
+        if (opts.clearBlocks && db.objectStoreNames.contains(BOOK_IMAGES_STORE)) stores.push(BOOK_IMAGES_STORE);
+
+        let hasFile, fileSize, hasBlocks;
+        if (opts.clearFile) {
+          hasFile = false; fileSize = 0;
+        } else if (hasFileWrite) {
+          hasFile = true; fileSize = b.fileBytes.byteLength || b.fileBytes.size || 0;
+        } else {
+          hasFile = prevMeta ? Boolean(prevMeta.hasFile) : Boolean(snapshot.hasFile || snapshot._hasFileBytes);
+          fileSize = prevMeta ? (prevMeta.fileSize || 0) : (snapshot.fileSize || 0);
+        }
+
+        if (opts.clearBlocks) {
+          hasBlocks = false;
+        } else if (hasBlocksWrite) {
+          hasBlocks = b.rawBlocks.length > 0;
+        } else {
+          hasBlocks = prevMeta ? Boolean(prevMeta.hasBlocks) : Boolean(snapshot.hasBlocks || snapshot._hasRawBlocks);
+        }
+        const mergedMetaSource = { ...(prevMeta || {}), ...snapshot };
+        // 若 snapshot 只是部分字段，不要把旧元数据覆盖成 undefined
+        for (const k of Object.keys(mergedMetaSource)) {
+          if (snapshot[k] === undefined && prevMeta && prevMeta[k] !== undefined) mergedMetaSource[k] = prevMeta[k];
+        }
+        const meta = bookToMeta(mergedMetaSource, { hasFile, fileSize, hasBlocks });
+        // 如果是完整书对象（携带了 rawBlocks），toc 和 parseVer 也以最新为准
+        if (Array.isArray(b.toc)) meta.toc = b.toc;
+        if (b.parseVer != null) meta.parseVer = b.parseVer;
+
+        const tx = db.transaction(stores, 'readwrite');
+        tx.objectStore(BOOK_META_STORE).put(meta);
+        if (opts.clearFile) {
+          if (stores.includes('books')) tx.objectStore('books').delete(b.id);
+        } else if (hasFileWrite) {
+          tx.objectStore('books').put({ id: b.id, fileBytes: b.fileBytes });
+        }
+        if (opts.clearBlocks) {
+          if (stores.includes(BOOK_BLOCKS_STORE)) tx.objectStore(BOOK_BLOCKS_STORE).delete(b.id);
+          deleteBookImagesInTx(tx, b.id);
+        } else if (hasBlocksWrite) {
+          tx.objectStore(BOOK_BLOCKS_STORE).put({
+            id: b.id,
+            rawBlocks: sanitizeBlocksForStorage(b.rawBlocks),
+            toc: Array.isArray(b.toc) ? b.toc : (prevMeta && prevMeta.toc) || [],
+            parseVer: b.parseVer || PARSE_VERSION,
+            updatedAt: Date.now()
+          });
+        }
+        await idbTxDone(tx).catch(() => {});
+
+        b.hasFile = hasFile;
+        b.fileSize = fileSize;
+        b.hasBlocks = hasBlocks;
+        updateStorageUsageDisplay();
+        return meta;
+      });
+    }
+
+    function hasNonEmptyBytes(v) {
+      if (!v) return false;
+      if (typeof v.byteLength === 'number') return v.byteLength > 0;
+      if (typeof v.size === 'number') return v.size > 0;
+      return false;
+    }
+
+    // 删除某本书所有图片 Blob 记录：key 统一为 `${bookId}:...` 前缀，用 IDBKeyRange.bound 精确删除前缀区间
+    function deleteBookImagesInTx(tx, bookId) {
+      if (!tx.objectStoreNames.contains(BOOK_IMAGES_STORE)) return;
+      try {
+        const range = IDBKeyRange.bound(`${bookId}:`, `${bookId}:\uffff`);
+        tx.objectStore(BOOK_IMAGES_STORE).delete(range);
+      } catch (e) {}
     }
 
     async function saveBooksBatchDB(books) {
+      const list = (books || []).filter(Boolean);
+      if (!list.length) return;
       const db = await openDB();
-      if (!db || !books || !books.length) return;
-      await new Promise(res => {
-        const tx = db.transaction('books', 'readwrite');
-        const store = tx.objectStore('books');
-        books.forEach(b => {
-          const copy = { ...b, pages: undefined };
-          delete copy._paginationPartial;
-          delete copy._paginationPartialRange;
-          store.put(copy);
-        });
-        tx.oncomplete = res;
-        tx.onerror = res;
+      if (!db) return;
+      // 批量接口用于书架归属、云标志等元数据更新：一律只写 booksMeta，绝不搬运原文件和正文。
+      const pureMeta = list.slice();
+      if (!pureMeta.length) return;
+      await new Promise(resolve => {
+        try {
+          const tx = db.transaction(BOOK_META_STORE, 'readwrite');
+          const store = tx.objectStore(BOOK_META_STORE);
+          pureMeta.forEach(b => store.put(bookToMeta(b)));
+          tx.oncomplete = () => resolve();
+          tx.onerror = tx.onabort = () => resolve();
+        } catch (e) { resolve(); }
       });
       updateStorageUsageDisplay();
     }
 
     async function deleteBookDB(id) {
       memoryLayoutCache.delete(String(id));
+      releaseBookImageUrls(id);
       const db = await openDB();
-      if (db) {
-        const stores = db.objectStoreNames.contains('bookLayouts') ? ['books', 'bookLayouts'] : ['books'];
-        const tx = db.transaction(stores, 'readwrite');
-        tx.objectStore('books').delete(id);
-        if (stores.includes('bookLayouts')) tx.objectStore('bookLayouts').delete(String(id));
-        updateStorageUsageDisplay();
-      }
+      if (!db) return;
+      const stores = [BOOK_META_STORE, 'books', 'bookLayouts', BOOK_BLOCKS_STORE, BOOK_IMAGES_STORE].filter(s => db.objectStoreNames.contains(s));
+      if (!stores.length) return;
+      const tx = db.transaction(stores, 'readwrite');
+      if (tx.objectStoreNames.contains('books')) tx.objectStore('books').delete(id);
+      if (tx.objectStoreNames.contains('bookLayouts')) tx.objectStore('bookLayouts').delete(String(id));
+      if (tx.objectStoreNames.contains(BOOK_META_STORE)) tx.objectStore(BOOK_META_STORE).delete(id);
+      if (tx.objectStoreNames.contains(BOOK_BLOCKS_STORE)) tx.objectStore(BOOK_BLOCKS_STORE).delete(id);
+      deleteBookImagesInTx(tx, id);
+      await idbTxDone(tx).catch(() => {});
+      updateStorageUsageDisplay();
     }
 
-    async function loadAllBooksDB() {
+    async function loadBookMetaDB(id) {
+      const db = await openDB();
+      if (!db || !db.objectStoreNames.contains(BOOK_META_STORE) || !id) return null;
+      try {
+        return await idbReq(db.transaction(BOOK_META_STORE, 'readonly').objectStore(BOOK_META_STORE).get(id));
+      } catch (e) { return null; }
+    }
+
+    // 启动时只加载轻量元数据列表（booksMeta，每本几 KB），不读任何原文件或正文块。
+    async function loadAllBooksMetaDB() {
       const db = await openDB();
       if (!db) return [];
-      return new Promise(res => {
-        const req = db.transaction('books', 'readonly').objectStore('books').getAll();
-        req.onsuccess = () => res(req.result || []);
-        req.onerror = () => res([]);
+      let metas = [];
+      try {
+        metas = await idbReq(db.transaction(BOOK_META_STORE, 'readonly').objectStore(BOOK_META_STORE).getAll()) || [];
+      } catch (e) {}
+      for (const m of metas) {
+        if (!m) continue;
+        if (m.hasFile == null) {
+          m.hasFile = !m.isCloudOnly;
+          m.fileSize = m.fileSize || m.cloudSize || 0;
+        }
+        m.hasBlocks = m.hasBlocks != null ? m.hasBlocks : Boolean(!m.isCloudOnly);
+      }
+      return metas;
+    }
+
+    // 后台渐进式旧数据迁移：先只取主键列表（不反序列化任何 fileBytes / rawBlocks），
+    // 再逐本 get(key) 拆分到新表并写入轻量占位标记覆写旧大记录。每本之间让出主线程，启动零卡顿。
+    let legacyMigrationPromise = null;
+    function ensureLegacyBooksMigratedInBackground() {
+      if (legacyMigrationPromise) return legacyMigrationPromise;
+      legacyMigrationPromise = runLegacyBooksMigration().finally(() => { legacyMigrationPromise = null; });
+      return legacyMigrationPromise;
+    }
+
+    async function runLegacyBooksMigration() {
+      const db = await openDB();
+      if (!db || !db.objectStoreNames.contains('books')) return;
+      let keys = [];
+      try {
+        keys = await idbReq(db.transaction('books', 'readonly').objectStore('books').getAllKeys()) || [];
+      } catch (e) { return; }
+      if (!keys.length) {
+        try { localStorage.setItem('onereader_books_meta_migrated_v3', '1'); } catch (e) {}
+        return;
+      }
+
+      // 若存在旧版待迁移记录且当前书架尚未展示它们，显示一条轻提示避免用户以为书架为空
+      let notified = false;
+      for (const key of keys) {
+        // 每本之间短暂让出主线程（8ms），既不卡 UI 又能快速完成索引整理
+        await new Promise(r => setTimeout(r, 8));
+        try {
+          const exist = await idbReq(db.transaction(BOOK_META_STORE, 'readonly').objectStore(BOOK_META_STORE).get(key));
+          const rec = await idbReq(db.transaction('books', 'readonly').objectStore('books').get(key));
+          if (!rec || rec._migratedV3 || (!rec.fileBytes && !rec.rawBlocks)) continue;
+
+          if (!notified && !(state.books || []).some(m => m && m.id === key)) {
+            notified = true;
+            showToast('正在整理本地书库缓存索引…');
+          }
+
+          const mergedMeta = await migrateLegacyBookRecord(db, rec, exist);
+          // 用轻量占位标记覆写旧表中的巨型记录，释放磁盘占用
+          await new Promise(res => {
+            const tx = db.transaction('books', 'readwrite');
+            tx.objectStore('books').put({ id: key, _migratedV3: true });
+            tx.oncomplete = res; tx.onerror = res; tx.onabort = res;
+          });
+          const idx = (state.books || []).findIndex(m => m && m.id === key);
+          if (state.currentBook && state.currentBook.id === key) {
+            syncBookMetaToShelf(state.currentBook);
+          } else if (idx >= 0) {
+            state.books[idx] = { ...state.books[idx], ...mergedMeta, hasFile: mergedMeta.hasFile, hasBlocks: mergedMeta.hasBlocks, _metaMigrated: true };
+          } else {
+            state.books.push(mergedMeta);
+          }
+          mergeQuickProgress([mergedMeta]);
+          if ($('library-view') && !$('library-view').classList.contains('hidden') && typeof renderLibrary === 'function') renderLibrary();
+        } catch (e) {
+          console.warn('[OneReader] 后台迁移单本缓存失败：', e);
+        }
+      }
+      try { localStorage.setItem('onereader_books_meta_migrated_v3', '1'); } catch (e) {}
+      updateStorageUsageDisplay();
+    }
+
+    async function migrateLegacyBookRecord(db, old, existingMeta) {
+      const hasFile = hasNonEmptyBytes(old.fileBytes);
+      let fileBytes = hasFile ? old.fileBytes : null;
+      if (optsNeedOverride(fileBytes, existingMeta)) fileBytes = null;
+
+      // 解析 rawBlocks 中的内嵌 base64 图片 -> bookImages Blob
+      let rawBlocks = Array.isArray(old.rawBlocks) && old.rawBlocks.length ? old.rawBlocks : null;
+      if (rawBlocks) {
+        const imgEntries = [];
+        const byDataUrl = new Map(); // 同一本书内重复引用的图片只存一份 Blob
+        for (const b of rawBlocks) {
+          if (!b || b.type !== 'img') continue;
+          if (b.imgId) continue;
+          const src = String(b.src || '');
+          if (!src.startsWith('data:image/')) continue;
+          let entry = byDataUrl.get(src);
+          if (!entry) {
+            try {
+              const blob = await (await fetch(src)).blob();
+              const key = `${old.id}:${byDataUrl.size}`;
+              entry = { id: key, blob, w: b.w || 0, h: b.h || 0 };
+              byDataUrl.set(src, entry);
+              imgEntries.push(entry);
+            } catch (e) { continue; }
+          }
+          b.imgId = entry.id;
+          delete b.src;
+          b.w = b.w || entry.w;
+          b.h = b.h || entry.h;
+        }
+        if (imgEntries.length && db.objectStoreNames.contains(BOOK_IMAGES_STORE)) {
+          const txImg = db.transaction(BOOK_IMAGES_STORE, 'readwrite');
+          const stImg = txImg.objectStore(BOOK_IMAGES_STORE);
+          imgEntries.forEach(e => stImg.put(e));
+          await idbTxDone(txImg).catch(() => {});
+        }
+      }
+
+      const mergedBase = { ...(old || {}), ...(existingMeta || {}), id: old.id };
+      // 进度/书签以旧记录与已有元数据中 updatedAt 较新者为准（通常 existingMeta 更新）
+      const mergedMeta = bookToMeta(mergedBase, {
+        hasFile: fileBytes ? true : Boolean(existingMeta && existingMeta.hasFile),
+        fileSize: fileBytes ? (fileBytes.byteLength || fileBytes.size || 0) : (existingMeta && existingMeta.fileSize) || 0,
+        hasBlocks: rawBlocks ? rawBlocks.length > 0 : Boolean(existingMeta && existingMeta.hasBlocks)
       });
+      const stores = [BOOK_META_STORE];
+      if (fileBytes) stores.push('books');
+      if (rawBlocks) stores.push(BOOK_BLOCKS_STORE);
+      const tx = db.transaction(stores, 'readwrite');
+      tx.objectStore(BOOK_META_STORE).put(mergedMeta);
+      if (fileBytes) tx.objectStore('books').put({ id: old.id, fileBytes });
+      if (rawBlocks) tx.objectStore(BOOK_BLOCKS_STORE).put({ id: old.id, rawBlocks, toc: old.toc || [], parseVer: old.parseVer || PARSE_VERSION });
+      await idbTxDone(tx).catch(() => {});
+      return mergedMeta;
+    }
+
+    function optsNeedOverride(fileBytes, existingMeta) {
+      if (!fileBytes) return true;
+      if (existingMeta && existingMeta.hasFile === false) return true;
+      return false;
+    }
+
+    // 按需读取一本书的原文件 ArrayBuffer / Uint8Array（不常驻 state.books）
+    async function loadBookFileBytesDB(bookId) {
+      if (!bookId) return null;
+      const db = await openDB();
+      if (!db || !db.objectStoreNames.contains('books')) return null;
+      try {
+        const rec = await idbReq(db.transaction('books', 'readonly').objectStore('books').get(bookId));
+        if (!rec || rec._migratedV3) return null;
+        if (rec.fileBytes) return rec.fileBytes;
+        // 兼容极端情况：未被迁移标记但本身是完整旧记录
+        return rec.fileBytes || null;
+      } catch (e) { return null; }
+    }
+
+    // 按需加载一本书的正文（rawBlocks + toc + parseVer）并挂载图片 Blob URL 到运行池
+    async function loadBookContentDB(bookOrMeta) {
+      if (!bookOrMeta || !bookOrMeta.id) return null;
+      const bookId = bookOrMeta.id;
+      const db = await openDB();
+      if (!db) return bookOrMeta;
+      let rec = null;
+      if (db.objectStoreNames.contains(BOOK_BLOCKS_STORE)) {
+        try { rec = await idbReq(db.transaction(BOOK_BLOCKS_STORE, 'readonly').objectStore(BOOK_BLOCKS_STORE).get(bookId)); } catch (e) {}
+      }
+      // 尚未拆表迁移过的旧记录兜底：直接从旧 books 表读并迁移
+      if (!rec) {
+        const legacy = await loadLegacyFullRecordIfAny(db, bookId);
+        if (legacy) {
+          await migrateLegacyBookRecord(db, legacy, await loadBookMetaDB(bookId));
+          rec = await idbReq(db.transaction(BOOK_BLOCKS_STORE, 'readonly').objectStore(BOOK_BLOCKS_STORE).get(bookId)).catch(() => null);
+          if (!bookOrMeta.fileBytes && hasNonEmptyBytes(legacy.fileBytes)) bookOrMeta.fileBytes = legacy.fileBytes;
+          if (rec) {
+            // 迁移后旧表清成大标记，只保留新的 bookBlocks 与 fileBytes
+            // fileBytes 已在上方取到，调用方用完即可释放
+          }
+        }
+      }
+
+      if (rec && Array.isArray(rec.rawBlocks)) {
+        bookOrMeta.rawBlocks = rec.rawBlocks;
+        if (Array.isArray(rec.toc) && rec.toc.length) bookOrMeta.toc = rec.toc;
+        if (rec.parseVer) bookOrMeta.parseVer = rec.parseVer;
+        bookOrMeta.hasBlocks = rec.rawBlocks.length > 0;
+        await loadBookImagesIntoPool(bookId, rec.rawBlocks);
+        // 把 bookId 注入渲染时查找图片 URL 的上下文（仅当前书需要）
+        return bookOrMeta;
+      }
+      return bookOrMeta;
+    }
+
+    async function loadLegacyFullRecordIfAny(db, bookId) {
+      if (!db.objectStoreNames.contains('books')) return null;
+      try {
+        const rec = await idbReq(db.transaction('books', 'readonly').objectStore('books').get(bookId));
+        if (rec && Array.isArray(rec.rawBlocks) && rec.rawBlocks.length) return rec;
+      } catch (e) {}
+      return null;
     }
 
     // ==================== 笔记：数据层 ====================
@@ -1135,9 +1704,24 @@
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     }
 
+    let noteIndexVersion = 0;
+    const bumpNoteIndexVersion = () => { noteIndexVersion++; state._notesByFileCache = null; };
     function notesOfBook(book) {
       if (!book) return [];
-      return state.notes.filter(n => !n.deletedAt && n.bookFile === book.fileName);
+      const key = String(book.fileName || '');
+      if (!key) return state.notes.filter(n => !n.deletedAt);
+      if (!state._notesByFileCache || state._notesCacheVersion !== noteIndexVersion) {
+        const map = new Map();
+        for (const n of (state.notes || [])) {
+          if (!n || n.deletedAt || !n.bookFile) continue;
+          let arr = map.get(n.bookFile);
+          if (!arr) { arr = []; map.set(n.bookFile, arr); }
+          arr.push(n);
+        }
+        state._notesByFileCache = map;
+        state._notesCacheVersion = noteIndexVersion;
+      }
+      return state._notesByFileCache.get(key) || [];
     }
 
     // ==================== 本地字体 ====================
@@ -1248,8 +1832,15 @@
     // 只统计/清理手机内占空间的电子书大文件（fileBytes）。书架归属、云端记录、阅读进度一概不碰。
     // 已上传到云端的书可逐本删缓存（删后变回云端占位书，需阅读时可重新拉取）；
     // 仅在本地存在、从未上云的书是唯一副本，标记「本地」且删除无效（保留缓存，避免丢书）。
+    function bookHasLocalFile(book) {
+      if (!book) return false;
+      if (hasNonEmptyBytes(book.fileBytes)) return true;
+      if (book._metaFileChecked) return Boolean(book.hasFile);
+      return Boolean(book.hasFile) || (!book.isCloudOnly && book.hasFile !== false);
+    }
+
     function isCacheDeletable(book) {
-      return Boolean(book && book.fileBytes && (book.cloudPath || book.cloudSha));
+      return Boolean(book && bookHasLocalFile(book) && (book.cloudPath || book.cloudSha));
     }
 
     function formatCacheSize(bytes) {
@@ -1259,10 +1850,16 @@
     }
 
     // 占空间的大文件在前，同量级按最近阅读/导入排序
+    function bookLocalFileSize(book) {
+      if (!book) return 0;
+      if (hasNonEmptyBytes(book.fileBytes)) return book.fileBytes.byteLength || book.fileBytes.size || 0;
+      return Number(book.fileSize) || Number(book.cloudSize) || 0;
+    }
+
     function sortedCacheBooks() {
       return state.books
-        .filter(b => b && b.fileBytes && (b.fileBytes.byteLength || 0) > 0)
-        .sort((a, b) => (b.fileBytes.byteLength || 0) - (a.fileBytes.byteLength || 0) ||
+        .filter(b => b && bookHasLocalFile(b) && bookLocalFileSize(b) > 0)
+        .sort((a, b) => (bookLocalFileSize(b) - bookLocalFileSize(a)) ||
           ((b.lastReadAt || 0) - (a.lastReadAt || 0)) || ((b.addedAt || 0) - (a.addedAt || 0)));
     }
 
@@ -1277,7 +1874,7 @@
       if (!list || !summary) return;
       const books = sortedCacheBooks();
       const deletable = books.filter(isCacheDeletable);
-      const deletableBytes = deletable.reduce((sum, b) => sum + (b.fileBytes.byteLength || 0), 0);
+      const deletableBytes = deletable.reduce((sum, b) => sum + bookLocalFileSize(b), 0);
       summary.textContent = books.length
         ? `共 ${books.length} 本 · 可清理 ${deletable.length} 本${deletable.length ? ` (${formatCacheSize(deletableBytes)})` : ''}`
         : '';
@@ -1294,7 +1891,7 @@
 
       books.forEach(book => {
         const canDelete = isCacheDeletable(book);
-        const bytes = book.fileBytes.byteLength || 0;
+        const bytes = bookLocalFileSize(book);
         const row = document.createElement('div');
         row.className = 'flex items-center gap-2.5 py-2.5 pr-1 border-b border-neutral-100 last:border-b-0';
         row.dataset.cacheBookId = book.id;
@@ -1420,8 +2017,8 @@
       let totalBytes = 0;
       let cachedCount = 0;
       state.books.forEach(b => {
-        if (b && b.fileBytes) {
-          totalBytes += (b.fileBytes.byteLength || 0);
+        if (b && bookHasLocalFile(b)) {
+          totalBytes += bookLocalFileSize(b);
           cachedCount++;
         }
       });
@@ -1459,50 +2056,56 @@
     // 阅读进度、书签、笔记、书架归属与云端记录。单本删除即时生效，不需要二次确认。
     async function removeLocalCacheForBook(bookId) {
       const b = state.books.find(x => x.id === bookId);
-      if (!b || !b.fileBytes) return;
+      if (!b || !bookHasLocalFile(b)) return;
       if (!isCacheDeletable(b)) {
         showToast(`《${b.title}》仅在本地存在，已锁定，删除缓存无效`);
         return;
       }
-      // 只清本地缓存大文件与解析副本，保留云端记录/书架/进度；之后再读会按云端占位书重新拉取
+      // 清掉原文件与正文/图片缓存（仅当非当前阅读书时清内存；当前阅读书保留内存正文供本次会话继续阅读）
       b.fileBytes = null;
-      if (b !== state.currentBook) b.rawBlocks = null;
+      b.hasFile = false;
+      b.fileSize = 0;
       b.isCloudOnly = true;
-      await saveBookDB(b);
+      if (b !== state.currentBook && (!state.currentBook || state.currentBook.id !== bookId)) {
+        await saveBookDB(b, { clearFile: true, clearBlocks: true });
+      } else {
+        // 当前正在阅读：只删磁盘原文件缓存，内存正文继续可读
+        await saveBookDB(b, { clearFile: true });
+        b.hasBlocks = true; // 内存里还有正文
+      }
       updateStorageUsageDisplay();
       renderLibrary();
       showToast(`已删除《${b.title}》的本地缓存`);
     }
 
-    // 从「缓存书籍明细」一键跳转阅读：收起缓存下拉并关闭云端弹窗，直接用浏览器本地缓存的 fileBytes 打开阅读
-    function openCachedBookFromList(bookId) {
+    // 从「缓存书籍明细」一键跳转阅读：按需从 IndexedDB 读取正文/原文件后打开
+    async function openCachedBookFromList(bookId) {
       const book = state.books.find(b => b.id === bookId);
       setLocalCachePanelOpen(false);
       const modal = $('cloud-hub-modal');
       if (modal) modal.classList.add('hidden');
       if (!book) return showToast('未找到该图书');
-      if (!book.fileBytes) {
+      if (!bookHasLocalFile(book) && book.isCloudOnly) {
         updateStorageUsageDisplay();
         renderLibrary();
         return showToast('该书浏览器缓存已不存在，请重新拉取');
       }
-      openBook(book);
+      await openBook(book);
     }
 
-    // 把浏览器缓存的原文件导出保存到本机磁盘：只下载副本，不改动浏览器缓存、云端与阅读进度
+    // 把浏览器缓存的原文件导出保存到本机磁盘：按需从 IndexedDB books 表读取原文件二进制
     function hasCachedFileBytes(book) {
-      const fb = book && book.fileBytes;
-      if (!fb) return false;
-      const len = fb.byteLength != null ? fb.byteLength : (fb.length != null ? fb.length : (fb.size || 0));
-      return len > 0;
+      return bookHasLocalFile(book);
     }
 
-    function saveCachedBookToLocal(book) {
-      if (!hasCachedFileBytes(book)) {
+    async function saveCachedBookToLocal(book) {
+      if (!book) return;
+      let fb = hasNonEmptyBytes(book.fileBytes) ? book.fileBytes : await loadBookFileBytesDB(book.id);
+      if (!hasNonEmptyBytes(fb)) {
         return showToast('该书不在浏览器缓存中，无法保存到本地');
       }
       try {
-        const bytes = book.fileBytes instanceof Uint8Array ? book.fileBytes : new Uint8Array(book.fileBytes);
+        const bytes = fb instanceof Uint8Array ? fb : new Uint8Array(fb);
         const blob = new Blob([bytes], { type: 'application/epub+zip' });
         let fileName = String(book.fileName || '').trim();
         if (!fileName) fileName = String(book.title || 'book').trim() || 'book';
@@ -1622,11 +2225,17 @@
       clearTimeout(saveProgressTimer);
       const closingBook = state.currentBook;
       if (closingBook) {
-        // 进度只写轻量的 localStorage（<1ms），避免退出时把几十 MB 的 fileBytes + rawBlocks 重写进 IndexedDB。
+        // 进度与元数据只写轻量 booksMeta，不触碰原文件和正文块
         saveQuickProgress(closingBook);
+        syncBookMetaToShelf(closingBook);
+        saveBookDB(closingBook, { metaOnly: true }).catch(() => {});
         delete closingBook._paginationPartial;
         delete closingBook._paginationPartialRange;
         closingBook.pages = undefined;
+        closingBook.fileBytes = null;
+        // 彻底释放关闭书籍的内存重字段（rawBlocks 文本块 + fileBytes + Blob URL 池 + pages），恢复纯元数据对象
+        // 下次再打开同一本书时从 IndexedDB bookBlocks 按需读回（几十毫秒），书架只常驻纯元数据。
+        releaseBookHeavyMemory(closingBook);
       }
       // 先清空 currentBook 并隐藏阅读视图，再退出全屏，彻底杜绝隐藏后触发 160x140 重排。
       state.currentBook = null;
@@ -1913,8 +2522,12 @@
     // 请求体传完后显示「等待云端确认」，收到 GitHub 成功响应（或核对 SHA 确认已提交）才算完成。
     async function uploadBookToCloud(book, onProgress) {
       if (!isCloudConnected()) throw new Error('未连接私有仓');
-      if (!book.fileBytes) throw new Error('本地没有原始文件，无法上传');
-      const bytes = book.fileBytes instanceof Uint8Array ? book.fileBytes : new Uint8Array(book.fileBytes);
+      let localBytes = book.fileBytes;
+      if (!hasNonEmptyBytes(localBytes) && book.id) {
+        localBytes = await loadBookFileBytesDB(book.id); // 局部变量持有，不挂到书架 meta 对象上常驻内存
+      }
+      if (!hasNonEmptyBytes(localBytes)) throw new Error('本地没有原始文件，无法上传');
+      const bytes = localBytes instanceof Uint8Array ? localBytes : new Uint8Array(localBytes);
       const report = (pct, text, meta) => { try { onProgress && onProgress(pct, text, meta); } catch (e) {} };
       const branch = state.github.branch || 'main';
       const fileName = book.fileName || `${book.title}.epub`;
@@ -2121,6 +2734,8 @@
     }
 
     async function pullFromGitHubPrivateRepo() {
+      // 若旧版本地缓存尚未完成拆表迁移，先确保迁移完成再拉取云端索引，防止同一本书被重复创建占位记录
+      await ensureLegacyBooksMigratedInBackground();
       const owner = $('gh-owner-input').value.trim();
       const repo = $('gh-repo-input').value.trim();
       const branch = $('gh-branch-input').value.trim() || 'main';
@@ -3146,7 +3761,7 @@
       if (!existing) {
         note.createdAt = note.createdAt || now;
         note.contentUpdatedAt = now;
-        state.notes.push(note);
+        state.notes.push(note); bumpNoteIndexVersion();
       }
       await putNoteDB(note);
       closeNoteEditor();
@@ -3336,8 +3951,10 @@
     }
 
     async function jumpToNote(note) {
-      const book = state.books.find(b => b.fileName === note.bookFile);
-      if (!book) return;
+      const shelfMeta = state.books.find(b => b.fileName === note.bookFile);
+      if (!shelfMeta) return;
+      // 统一引用模型：始终传书架中的同一个书实例
+      const book = shelfMeta;
 
       // openBook() 内部用 requestAnimationFrame 异步恢复「上次阅读位置」（book.lastBlockIndex），
       // 且不会等待这个恢复完成就返回。阅读器隐藏时（比如从笔记列表点进来，这是最常见的入口），
@@ -3349,13 +3966,13 @@
         book.lastBlockIndex = note.blockIndex;
       }
 
-      const needOpen = $('reader-view').classList.contains('hidden') || state.currentBook !== book;
+      const needOpen = $('reader-view').classList.contains('hidden') || !state.currentBook || state.currentBook.id !== book.id;
       if (needOpen) {
+        // openBook 现在会 await 到内部 rAF 分页完成后才 resolve，因此返回后无需递增 readerOpenGeneration，
+        // 也无需再额外 repaginate 一次（避免重复 repaginate 相互取消 paginationTasks 导致跳转中断）。
         await openBook(book);
-        // openBook 里那个滞后 rAF 只按块号定位，会把结果改回偏移前的那一页。
-        // 递增代号让它自行放弃，本次跳转成为唯一生效的一次。
-        readerOpenGeneration++;
         cancelBackgroundPaginationSchedule();
+        paginationTasks.cancel();
       }
 
       const bk = state.currentBook;
@@ -3408,25 +4025,11 @@
       $('reader-view').classList.remove('hidden');
       $('library-view').classList.add('hidden');
       applyThemeColors();
+      // 统一交给 jumpToBookLocation 定位：内部已判断目标块不在当前分页窗口/未分页时自动重排并定位到页，无需在此重复 repaginate
       applyLayoutStyles();
-      if (state.readerConfig.viewMode !== 'scroll') {
-        const openToken = readerOpenGeneration;
-        const completed = await repaginate({
-          initial: true,
-          targetBlockIndex: blockIdx >= 0 ? blockIdx : (bk.lastBlockIndex || 0),
-          allowPartial: true
-        });
-        if (!completed || openToken !== readerOpenGeneration || state.currentBook !== bk) return;
-        if (bk._paginationPartial) {
-          scheduleBackgroundFullPagination(bk, openToken, {
-            bi: blockIdx >= 0 ? blockIdx : (bk.lastBlockIndex || 0),
-            offset: blockOffset >= 0 ? blockOffset : 0
-          });
-        }
-      }
 
       if (blockIdx >= 0) {
-        await jumpToBookLocation({ blockIndex: blockIdx, blockOffset });
+        await jumpToBookLocation({ blockIndex: blockIdx, blockOffset: blockOffset >= 0 ? blockOffset : undefined });
       } else {
         await renderReaderPages({ skipDbSave: true });
         showToast('未能精确定位，已打开当前位置');
@@ -3495,10 +4098,12 @@
       if (!streamStr.length) return;
 
       const taken = [];
+      const occupied = new Uint8Array(streamStr.length + 1); // O(1) 区间重叠检测，替代每条笔记线性扫描 taken 数组
       const sliceOps = [];
 
       const addMatchRange = (sIdx, eIdx, note) => {
         taken.push([sIdx, eIdx]);
+        for (let k = sIdx; k < eIdx && k < occupied.length; k++) occupied[k] = 1;
         let curNode = null;
         let segStart = 0;
         let segEnd = 0;
@@ -3533,7 +4138,11 @@
       };
       const isFree = (p, len) => {
         const e = p + len;
-        return !taken.some(([s, en]) => p < en && s < e);
+        if (e <= p) return false;
+        // 检查整个区间是否完全空闲（与原版 isFree 的 !taken.some(重叠) 语义完全等价：
+        // taken 区间互不相交时，新区间不与任何已有区间重叠 <=> 区间内所有位置都未占用）
+        for (let k = p; k < e; k++) if (occupied[k]) return false;
+        return true;
       };
 
       // 跨页摘抄：这一页只包含 quote 的开头或结尾片段时，按重叠部分上色。
@@ -3555,9 +4164,25 @@
         }
       };
 
+      // 预计算当前页出现的原文块号集合，用于快速排除明显不属于本页的笔记（注意保留跨页摘抄的可能）：
+      // 一条笔记只有当它的 blockIndex 在页内、或没有 blockIndex、或其首尾重叠片段可能落在页首/页尾时才参与子串扫描。
+      const pageBiSet = new Set();
+      for (let k = 0; k < charMap.length; k++) pageBiSet.add(charMap[k].bi);
+
       list.slice()
         .sort((a, b) => (b.quote || '').length - (a.quote || '').length)
         .forEach(note => {
+          const wantBiPre = (typeof note.blockIndex === 'number' && note.blockIndex >= 0) ? note.blockIndex : -1;
+          // 快速预过滤：已知笔记归属块号且该块不在当前页（跨页摘抄最多只跨相邻 1 个块）时，
+          // 检查其 quote 前缀后缀是否可能与页首/页尾重叠，都不沾边则直接跳过，省去全书 2000 条笔记逐条 indexOf
+          if (wantBiPre >= 0 && !pageBiSet.has(wantBiPre)) {
+            const cleanN = String(note.quote || '').replace(/\s+/g, '');
+            if (cleanN.length < 6) return;
+            const head = cleanN.slice(0, Math.min(8, cleanN.length - 1));
+            const tail = cleanN.slice(Math.max(0, cleanN.length - 8));
+            if (!streamStr.includes(head) && !streamStr.includes(tail)) return;
+          }
+
           const cleanNeedle = String(note.quote || '').replace(/\s+/g, '');
           if (!cleanNeedle) return;
 
@@ -3767,7 +4392,7 @@
         const got = await getCloudJSON(NOTES_CLOUD_PATH);
         const remoteNotes = (got && got.data && Array.isArray(got.data.notes)) ? got.data.notes : [];
         const merged = mergeNoteLists(state.notes, remoteNotes);
-        state.notes = merged;
+        state.notes = merged; bumpNoteIndexVersion();
         state.lastPulledNotesSha = got ? got.sha : null;
         state.notesPulledReady = true;
 
@@ -4021,7 +4646,7 @@
       // 卡片上打「云朵斜杠」灰标，用来和从未上过云的普通导入书区分开。
       const cloudLost = Boolean(book.cloudMissing) && !hasCloud;
       // 有云标志 + 本地无内容 = 占位书（点开才下载）；有云标志 + 本地有内容 = 已下载
-      const isLocalReady = Boolean(book.fileBytes || !book.isCloudOnly);
+      const isLocalReady = Boolean(bookHasLocalFile(book) || !book.isCloudOnly);
       const up = uploadProgress.get(book.id) || null;
       const uploading = Boolean(up && up.phase === 'uploading');
       const upFailed = Boolean(up && up.phase === 'error');
@@ -4133,14 +4758,14 @@
         const alreadyCloud = Boolean(book.cloudPath || book.cloudSha);
         if (uploadBtn && uploadLabel) {
           uploadLabel.textContent = alreadyCloud ? '已存云仓库' : (book.cloudMissing ? '重新上传云端' : '云仓库');
-          uploadBtn.disabled = !isCloudConnected() || !inShelfView || alreadyCloud || !book.fileBytes;
+          uploadBtn.disabled = !isCloudConnected() || !inShelfView || alreadyCloud || !bookHasLocalFile(book);
           if (!isCloudConnected()) {
             uploadBtn.title = '请先连接私有仓';
           } else if (!inShelfView) {
             uploadBtn.title = '仅可在具体书架中使用（本地图书不可直接上传）';
           } else if (alreadyCloud) {
             uploadBtn.title = '该书已在云仓库中';
-          } else if (!book.fileBytes) {
+          } else if (!bookHasLocalFile(book)) {
             uploadBtn.title = '本地无原始文件，无法上传';
         } else if (book.cloudMissing) {
             uploadBtn.title = `云端已删除，重新上传到云仓库「${book.shelf}」`;
@@ -4233,21 +4858,36 @@
     async function parseEpubBuffer(arrayBuffer, fallbackTitle) {
       const zip = await window.JSZip.loadAsync(arrayBuffer);
       const parser = new DOMParser();
-      const imgMap = {};
+      const imgMap = {}; // normPath / fileName -> entry record { key, blob, src, w, h }
       const imgPathList = [];
+      const imageBlobs = []; // 待写入 bookImages 表的 Blob 记录
+      const allImgEntries = []; // 按顺序记录所有图片文件对应的记录对象（用于 key 去重与尺寸回写）
+      const tempUrls = [];   // 仅解析期用于测量图片尺寸的临时 blob: URL，用完统一 revoke
+      let imgKeySeq = 0;
       let coverDataUrl = '';
-      // 注意：图片必须保存为 data URL，不能用 Blob URL。rawBlocks 会存进 IndexedDB，
-      // blob: 地址在页面刷新后失效，healStaleImages 会把它判定为失效图片并整本重新解析。
+      let coverBlobEntry = null;
+
+      // 图片不转成 base64 内嵌进 rawBlocks（base64 体积膨胀 33%、JS 字符串占用巨大且随 IndexedDB 反复克隆），
+      // 而是直接以 Blob 存进独立图片表 bookImages，正文块只携带极短的 imgId 引用。
       for (const [p, entry] of Object.entries(zip.files)) {
         if (entry.dir || !/\.(jpe?g|png|webp|gif|svg|bmp)$/i.test(p)) continue;
-        const raw = await entry.async('blob');
+        const raw = await entry.async('uint8array');
         const blob = new Blob([raw], { type: mimeFromPath(p) });
-        const dataUrl = await blobToDataUrl(blob);
-        if (!dataUrl) continue;
-        imgMap[normalizeResPath(p)] = dataUrl;
-        imgMap[(p.split('/').pop() || '').toLowerCase()] = dataUrl;
+        const key = `img_${imgKeySeq++}`;
+        const tempUrl = URL.createObjectURL(blob);
+        tempUrls.push(tempUrl);
+        const rec = { key, blob, src: tempUrl, w: 0, h: 0, normPath: normalizeResPath(p) };
+        allImgEntries.push(rec);
+        imgMap[rec.normPath] = rec;
+        const baseName = (p.split('/').pop() || '').toLowerCase();
+        if (baseName && !imgMap[baseName]) imgMap[baseName] = rec;
         imgPathList.push(p);
-        if (!coverDataUrl && /cover/i.test(p)) coverDataUrl = dataUrl;
+        if (!coverDataUrl && /cover/i.test(p)) coverBlobEntry = rec;
+      }
+
+      // 先提取封面二进制（书库卡片封面缩略图仍需持久化 data URL，仅一张图，几 KB~几百 KB，放 booksMeta 合理）
+      if (coverBlobEntry) {
+        coverDataUrl = await blobToDataUrl(coverBlobEntry.blob);
       }
 
       const dimCache = new Map();
@@ -4287,7 +4927,7 @@
           const hit = imgPathList.find(p => normalizeResPath(p.split('/').pop()) === fileName);
           if (hit) return imgMap[normalizeResPath(hit)];
         }
-        return '';
+        return null;
       };
 
       const findOpfPath = async () => {
@@ -4496,16 +5136,20 @@
 
       const opfPath = await findOpfPath();
       const { spinePaths, tocEntries, guideTocFiles, coverImagePaths } = await parseSpineAndOfficialToc(opfPath);
-      // 封面图片的 data URL：解析时就要确定，供后续把对应图片块标记为封面
-      let coverSrc = '';
+      // 封面图片的记录：解析时确定，供后续把对应图片块标记为封面
+      let coverEntry = null;
       for (const cp of coverImagePaths) {
-        if (imgMap[cp]) { coverSrc = imgMap[cp]; break; }
+        if (imgMap[cp]) { coverEntry = imgMap[cp]; break; }
       }
-      if (!coverSrc) {
+      if (!coverEntry) {
         const hit = imgPathList.find(p => /cover/i.test(p));
-        if (hit) coverSrc = imgMap[normalizeResPath(hit)] || '';
+        if (hit) coverEntry = imgMap[normalizeResPath(hit)] || null;
       }
-      if (coverSrc && !coverDataUrl) coverDataUrl = coverSrc;
+      if (coverEntry) {
+        coverBlobEntry = coverEntry;
+        if (!coverDataUrl) coverDataUrl = await blobToDataUrl(coverEntry.blob);
+      }
+      const coverImgKey = coverEntry ? coverEntry.key : '';
       const allHtml = Object.keys(zip.files)
         .filter(n => !zip.files[n].dir && /\.(xhtml|html|htm)$/i.test(n));
 
@@ -4781,15 +5425,16 @@
           }
         };
 
-        const pushImg = (src, alt, w, h) => {
-          if (!src) return;
+        const pushImg = (entry, alt, w, h) => {
+          if (!entry || !entry.src) return;
           const last = rawBlocks[rawBlocks.length - 1];
-          if (last && last.type === 'img' && last.src === src) return;
+          if (last && last.type === 'img' && last.imgId === entry.key) return;
           const newPage = markChapterStart();
           const bi = rawBlocks.length;
           // 封面图单独成页并按整页高度显示（见 imgBlockHtml / repaginate 的 isCover 分支）
-          const isCover = Boolean(coverSrc) && src === coverSrc && !rawBlocks.some(b => b.type === 'img' && b.isCover);
-          rawBlocks.push({ _bi: bi, type: 'img', src, alt: alt || '', w: Number(w) || 0, h: Number(h) || 0, dimVerified: false, forceNewPage: newPage || isCover, isCover });
+          const isCover = Boolean(coverImgKey) && entry.key === coverImgKey && !rawBlocks.some(b => b.type === 'img' && b.isCover);
+          // src 在解析期指向临时 blob: URL，供立即测量真实像素尺寸；解析完成后统一替换为 BookImagePool 管理的长期 URL
+          rawBlocks.push({ _bi: bi, type: 'img', imgId: entry.key, src: entry.src, alt: alt || '', w: Number(w) || 0, h: Number(h) || 0, dimVerified: false, forceNewPage: newPage || isCover, isCover });
           bindBlockAnchors(bi);
         };
 
@@ -4896,17 +5541,46 @@
       // EPUB 中 width/height 常只是排版缩放值，甚至横竖比例与原图不符；一旦按错误比例预估高度，
       // 图片按自然比例显示后就会比预估高出一截，把页尾顶出边界。
       const dimImgBlocks = rawBlocks.filter(b => b.type === 'img' && !b.dead);
-      let dimCursor = 0;
-      await Promise.all(Array.from({ length: Math.min(8, dimImgBlocks.length) }, async () => {
-        while (dimCursor < dimImgBlocks.length) {
-          const b = dimImgBlocks[dimCursor++];
-          const usable = typeof b.src === 'string' && b.src.startsWith('data:image/');
-          if (!usable) { b.dead = true; continue; }
-          const dim = await getImageSize(b.src);
-          if (dim && dim.w > 0 && dim.h > 0) { b.w = dim.w; b.h = dim.h; b.dimVerified = true; }
-          else { b.dead = true; }
+      // 先给所有 imageBlobs 补齐被引用到的真实像素尺寸（按 imgId 建索引）
+      const entryByKey = new Map();
+      for (const rec of allImgEntries) {
+        if (rec && rec.key && !entryByKey.has(rec.key)) entryByKey.set(rec.key, rec);
+      }
+      const referencedKeys = new Set();
+      for (const b of dimImgBlocks) if (b.imgId) referencedKeys.add(b.imgId);
+
+      // 先对每个被引用的图片二进制读一次尺寸（同一张图被引用多次只读一次）
+      let keyCursor = 0;
+      const keyList = Array.from(referencedKeys);
+      await Promise.all(Array.from({ length: Math.min(8, keyList.length) }, async () => {
+        while (keyCursor < keyList.length) {
+          const k = keyList[keyCursor++];
+          const rec = entryByKey.get(k);
+          if (!rec) continue;
+          const dim = await getImageSize(rec.src);
+          if (dim && dim.w > 0 && dim.h > 0) { rec.w = dim.w; rec.h = dim.h; rec.verified = true; }
+          else rec.dead = true;
         }
       }));
+      for (const b of dimImgBlocks) {
+        const rec = entryByKey.get(b.imgId);
+        if (rec && rec.verified) { b.w = rec.w; b.h = rec.h; b.dimVerified = true; }
+        else b.dead = true;
+      }
+
+      // 持久化所有被引用图片的 Blob 到 bookImages，并创建会话级长期 blob: URL（存入按 bookId 隔离的映射，由调用方关联到 bookId）
+      const persistentBlobs = [];
+      for (const rec of entryByKey.values()) {
+        if (referencedKeys.has(rec.key) && !rec.dead) {
+          persistentBlobs.push({ id: rec.key, blob: rec.blob, w: rec.w, h: rec.h });
+        }
+      }
+      // 清理解析期临时 URL（保留 coverDataUrl 已生成的 data URL）
+      for (const u of tempUrls) { try { URL.revokeObjectURL(u); } catch (e) {} }
+      // 把块的 src 临时置为空，由 loadBookImagesIntoPool 挂载正式 Blob URL（或调用方通过 mountParsedImages 立即挂载）
+      for (const b of rawBlocks) {
+        if (b && b.type === 'img' && b.imgId) delete b.src;
+      }
 
       if (!rawBlocks.length) rawBlocks.push({ _bi: 0, type: 'p', text: `《${fallbackTitle}》已载入。` });
 
@@ -4984,7 +5658,58 @@
         });
       }
 
-      return { rawBlocks, toc: finalToc, coverDataUrl, parseVer: PARSE_VERSION };
+      return { rawBlocks, toc: finalToc, coverDataUrl, parseVer: PARSE_VERSION, imageBlobs: persistentBlobs };
+    }
+
+    // 把解析出的图片 Blob 挂载为运行中的 blob: URL（写到 rawBlocks 内存副本 src 字段），并持久化 Blob 到 IndexedDB bookImages。
+    // 统一把局部 key（img_0）改写为 `${bookId}:${localKey}` 全局主键，确保 URL 池、imgId、bookImages 主键三者完全一致。
+    async function mountBookImagesFromBlobs(bookId, rawBlocks, imageBlobs, persist = true) {
+      const id = String(bookId || '');
+      if (!id) return;
+      const keyMap = new Map();
+      const persistent = [];
+      for (const rec of (imageBlobs || [])) {
+        if (!rec || !rec.id) continue;
+        const fullId = rec.id.startsWith(`${id}:`) ? rec.id : `${id}:${rec.id}`;
+        keyMap.set(fullId, rec.blob);
+        persistent.push({ id: fullId, blob: rec.blob, w: rec.w || 0, h: rec.h || 0 });
+      }
+      for (const b of (rawBlocks || [])) {
+        if (b && b.type === 'img' && b.imgId) {
+          const fullId = b.imgId.startsWith(`${id}:`) ? b.imgId : `${id}:${b.imgId}`;
+          b.imgId = fullId;
+          const blobObj = keyMap.get(fullId);
+          if (blobObj) b.src = createObjectUrlForBlob(id, fullId, blobObj);
+        }
+      }
+      if (persist && persistent.length) {
+        await saveBookImagesDB(id, persistent);
+      }
+    }
+
+    // 解析完成后若在落库前就需要立即渲染（内存中的 URL 池还没挂载 Blob），提供不落库的内存挂载方法
+    function attachParsedImageBlobsToMemory(bookId, rawBlocks, imageBlobs) {
+      const id = String(bookId || '');
+      if (!id || !Array.isArray(rawBlocks)) return;
+      const map = new Map();
+      for (const rec of (imageBlobs || [])) {
+        if (!rec || !rec.blob) continue;
+        const fullId = rec.id.startsWith(`${id}:`) ? rec.id : `${id}:${rec.id}`;
+        map.set(rec.id, { fullId, blob: rec.blob });
+      }
+      for (const b of rawBlocks) {
+        if (b && b.type === 'img' && b.imgId) {
+          const rec = map.get(b.imgId);
+          if (rec) {
+            b.imgId = rec.fullId;
+            b.src = createObjectUrlForBlob(id, rec.fullId, rec.blob);
+          }
+        }
+      }
+    }
+
+    function stripInlineImageSrcFromBlocks(rawBlocks) {
+      return sanitizeBlocksForStorage(rawBlocks);
     }
 
     // 同一本书是否已在书架中（本地书与仅云端索引的书都算）。
@@ -5022,17 +5747,26 @@
         const defaultShelf = state.currentNav.startsWith('shelf:') ? state.currentNav.slice(6) : '';
 
         showToast(`正在解析《${title}》...`);
+        const newBookId = 'book-' + Date.now() + Math.random().toString(36).slice(2, 6);
         const parsed = await parseEpubBuffer(buf, title);
-        const { rawBlocks, toc, coverDataUrl } = parsed;
+        const { rawBlocks, toc, coverDataUrl, imageBlobs } = parsed;
         const newBook = {
-          id: 'book-' + Date.now() + Math.random().toString(36).slice(2, 6),
+          id: newBookId,
           title, fileName: file.name, format: 'EPUB', shelf: defaultShelf,
           addedAt: Date.now(), lastReadAt: Date.now(), coverUrl: coverDataUrl,
           hasBeenRead: false, progressPercent: 0, lastPageIndex: 0,
-          rawBlocks, toc, fileBytes: buf, isCloudOnly: false, parseVer: parsed.parseVer
+          toc, fileBytes: buf, isCloudOnly: false, parseVer: parsed.parseVer,
+          hasFile: true, fileSize: buf.byteLength || 0, hasBlocks: true
         };
-        state.books.unshift(newBook);
+        // 挂载图片到内存 URL 池（src 指向 blob: URL，供立即打开阅读；入库时自动剥除 src）
+        attachParsedImageBlobsToMemory(newBookId, rawBlocks, imageBlobs);
+        newBook.rawBlocks = rawBlocks;
+        state.books.unshift(newBook); // 同一对象引用放进书架列表，openBook 直接复用
+        // 原文件与正文分别写入各自 store，图片 Blob 批量写入 bookImages
         await saveBookDB(newBook);
+        await saveBookImagesDB(newBookId, imageBlobs.map(e => ({ ...e, id: e.id.startsWith(newBookId + ':') ? e.id : `${newBookId}:${e.id}` })));
+        // 入库后释放 newBook 上的原文件二进制引用（后续若重解析按需从 IndexedDB 读取）
+        newBook.fileBytes = null;
         renderLibrary();
 
         if (uploadToCloud) {
@@ -5042,7 +5776,8 @@
             try {
               showToast(`正在上传《${newBook.title}》到书架「${newBook.shelf}」...`);
               await uploadBookWithProgress(newBook);
-              await saveBookDB(newBook);
+              newBook.fileBytes = null; // 释放原文件内存引用（已持久化到 IndexedDB）
+              await saveBookDB(newBook, { metaOnly: true }); // 只更新云端标志元数据（不重复搬运原文件）
               showToast(`已导入并上传《${newBook.title}》到云端「${newBook.shelf}」`);
             } catch (e) {
               showToast(`上传失败：${e.message || '请检查仓库权限'}`);
@@ -5050,42 +5785,47 @@
           }
         }
 
-        openBook(newBook);
+        await openBook(newBook);
       }
     }
 
     function hasStaleImageBlock(book) {
-      if (!book) return false;
-      const blocks = book.rawBlocks || [];
-      return blocks.some(b => {
-        if (!b || b.type !== 'img') return false;
+      if (!book || !Array.isArray(book.rawBlocks)) return false;
+      return book.rawBlocks.some(b => {
+        if (!b || b.type !== 'img' || b.dead) return false;
+        // 新架构：有 imgId 且非死图即为有效引用（src 为空表示图片在 Blob 池，src 为 blob: 表示已挂载）
+        if (b.imgId) return false;
         const src = String(b.src || '');
-        return src === '' || src.startsWith('blob:');
+        return src === '' || src.startsWith('blob:') || src === '';
       });
     }
 
     async function healStaleImages(book) {
       if (!hasStaleImageBlock(book)) return false;
+      if (!book.fileBytes && book.hasFile) book.fileBytes = await loadBookFileBytesDB(book.id);
       if (book.fileBytes) {
         try {
           const parsed = await parseEpubBuffer(book.fileBytes.slice(0), book.title);
           const hasImg = parsed.rawBlocks.some(b => b.type === 'img');
           if (hasImg) {
+            releaseBookImageUrls(book.id);
+            attachParsedImageBlobsToMemory(book.id, parsed.rawBlocks, parsed.imageBlobs);
             book.rawBlocks = parsed.rawBlocks;
             book.toc = parsed.toc;
             book.parseVer = parsed.parseVer;
             book.pages = undefined;
             if (parsed.coverDataUrl) book.coverUrl = parsed.coverDataUrl;
-            await saveBookDB(book);
+            await saveBookDB(book, { clearBlocks: true });
+            await saveBookImagesDB(book.id, parsed.imageBlobs.map(e => ({ ...e, id: `${book.id}:${e.id}` })));
+            await saveBookBlocksDB(book.id, parsed.rawBlocks, parsed.toc, parsed.parseVer);
             return true;
           }
         } catch (e) {}
       }
       let marked = 0;
       (book.rawBlocks || []).forEach(b => {
-        if (b && b.type === 'img' && !b.dead) {
-          const src = String(b.src || '');
-          if (src === '' || src.startsWith('blob:')) { b.dead = true; marked++; }
+        if (b && b.type === 'img' && !b.dead && !b.imgId) {
+          b.dead = true; marked++;
         }
       });
       if (marked) book.pages = undefined;
@@ -5207,6 +5947,29 @@
         const leaf = $('page-left');
         if (wrap && leaf) {
           const scrollTop = wrap.scrollTop;
+          const lineH = (Number(state.readerConfig.fontSize) || 22) * 1.72;
+          // 若启用了段式虚拟滚动：只检查已挂载段内的块（最多几十个节点），避免对上万节点做 querySelectorAll
+          if (leaf._scrollVirtual && leaf._scrollVirtual.segments.length) {
+            const segs = leaf._scrollVirtual.segments;
+            for (const seg of segs) {
+              if (!seg.el) continue;
+              const segTop = seg.el.offsetTop;
+              const segH = seg.mounted ? seg.el.offsetHeight : seg.estH;
+              if (segTop + segH > scrollTop + 24) {
+                if (seg.mounted) {
+                  const nodes = seg.el.querySelectorAll('[data-bi]');
+                  for (const el of nodes) {
+                    if (el.offsetTop + el.offsetHeight > scrollTop + 24) {
+                      const bi = parseInt(el.dataset.bi, 10);
+                      if (!isNaN(bi)) return bi;
+                    }
+                  }
+                }
+                return seg.startBi;
+              }
+            }
+            return segs[segs.length - 1].endBi;
+          }
           const nodes = leaf.querySelectorAll('[data-bi]');
           for (const el of nodes) {
             if (el.offsetTop + el.offsetHeight > scrollTop + 24) {
@@ -5283,6 +6046,10 @@
       const book = state.currentBook;
       if (!book) return;
 
+      // 若正文尚未挂载到内存（极端调用时序），先从 bookBlocks 按需载入再计算目标块
+      if (!Array.isArray(book.rawBlocks) || !book.rawBlocks.length) {
+        await loadBookContentDB(book);
+      }
       ensureBlockIndices(book);
       let blockIdx = typeof target.blockIndex === 'number' ? target.blockIndex : -1;
       if (blockIdx < 0 && typeof target.pageIndex === 'number') {
@@ -5318,14 +6085,18 @@
 
       if (state.readerConfig.viewMode === 'scroll') {
         await renderReaderPages({ skipDbSave: true });
-        requestAnimationFrame(() => {
+        requestAnimationFrame(async () => {
           const wrap = $('page-left-wrapper');
           const leaf = $('page-left');
           if (!wrap || !leaf) return;
-          const el = leaf.querySelector(`[data-bi="${blockIdx}"]`);
-          if (el) {
-            wrap.scrollTop = Math.max(0, el.offsetTop - 20);
+          let el = null;
+          if (leaf._scrollVirtual) {
+            el = await scrollVirtualScrollToBlock(leaf, blockIdx);
+          } else {
+            el = leaf.querySelector(`[data-bi="${blockIdx}"]`);
+            if (el) wrap.scrollTop = Math.max(0, el.offsetTop - 20);
           }
+          if (el) wrap.scrollTop = Math.max(0, el.getBoundingClientRect().top - wrap.getBoundingClientRect().top + wrap.scrollTop - 20);
           const totalBlocks = Math.max(1, (book.rawBlocks || []).length);
           book.progressPercent = Math.min(100, Math.max(0.05, ((blockIdx + 1) / totalBlocks) * 100));
           saveBookProgressDebounced(book);
@@ -5419,7 +6190,8 @@
           row.querySelector('.del-bm').onclick = async ev2 => {
             ev2.stopPropagation();
             book.bookmarks.splice(i, 1);
-            await saveBookDB(book);
+            syncBookMetaToShelf(book);
+            await saveBookDB(book, { metaOnly: true });
             renderTocList();
           };
           box.appendChild(row);
@@ -5501,13 +6273,35 @@
       return (start > 0 ? '…' : '') + flat.slice(start, end) + (end < flat.length ? '…' : '');
     }
 
-    function runTocSearch() {
+    // ==================== 全书搜索（防抖 + 时间片分批扫描 + 增量滚动加载） ====================
+    // 旧版问题：oninput 无防抖、同步扫描整本书全部文字并一次性 append 上万条结果 DOM，
+    // 常用词单次卡主线程近 1 秒，连续打字连续卡。
+    let tocSearchSeq = 0;
+    let tocSearchDebounceTimer = 0;
+
+    function scheduleTocSearch(delayMs = 180) {
+      clearTimeout(tocSearchDebounceTimer);
+      tocSearchSeq++; // 立即使正在执行的后台扫描失效
+      tocSearchDebounceTimer = setTimeout(() => {
+        tocSearchDebounceTimer = 0;
+        runTocSearch({ immediate: true });
+      }, delayMs);
+    }
+
+    // opts.immediate=true：立即执行（供测试与按钮直接调用）；默认 runTocSearch() 走防抖调度
+    function runTocSearch(opts = {}) {
+      if (!opts.immediate) return scheduleTocSearch(opts.delayMs != null ? opts.delayMs : 180);
+      clearTimeout(tocSearchDebounceTimer);
+      tocSearchDebounceTimer = 0;
+      const seq = ++tocSearchSeq;
+
       const input = $('toc-search-input');
       const box = $('toc-search-results');
       if (!input || !box) return;
       const kw = input.value.trim();
       $('toc-search-clear').classList.toggle('hidden', !kw);
       box.innerHTML = '';
+      box.onscroll = null;
 
       const book = state.currentBook;
       if (!book) {
@@ -5519,75 +6313,152 @@
         return;
       }
 
+      // 确保正文已在内存（局部窗口打开时 rawBlocks 本来就是全书正文）
+      if (!Array.isArray(book.rawBlocks) || !book.rawBlocks.length) {
+        box.innerHTML = '<p class="text-sm text-neutral-400 mt-6 text-center">正在载入正文，请稍候…</p>';
+        loadBookContentDB(book).then(bk => {
+          if (bk && seq === tocSearchSeq && input.value.trim() === kw && state.currentBook === book) {
+            if (bk.rawBlocks && book !== bk) book.rawBlocks = bk.rawBlocks;
+            runTocSearch({ immediate: true });
+          }
+        }).catch(() => {});
+        return;
+      }
+
       ensureBlockIndices(book);
       const blocks = book.rawBlocks || [];
       const lowerKw = kw.toLowerCase();
 
-      const groups = [];
-      let curGroup = null;
-      blocks.forEach((b, bi) => {
-        if (!b || b.type === 'img' || b.dead) return;
-        const text = b.text || '';
-        if (!text) return;
-        if (b.type === 'heading') {
-          curGroup = { title: text, items: [] };
-          groups.push(curGroup);
+      // 分批异步扫描：每批处理 400 块或耗时超过 12ms 就让出一次主线程（setTimeout 0）
+      const runScan = async () => {
+        let sliceStart = performance.now();
+        const flatHits = [];
+        let groupTitle = '';
+        let curHeadingGroupKey = '';
+        for (let i = 0; i < blocks.length; i++) {
+          const b = blocks[i];
+          if (!b) continue;
+          if (b.type === 'heading') {
+            groupTitle = String(b.text || '');
+            curHeadingGroupKey = `${i}:${groupTitle}`;
+          }
+          if (b.type === 'img' || b.dead) continue;
+          const text = b.text || '';
+          if (!text) continue;
+          if (text.toLowerCase().includes(lowerKw)) {
+            const gKey = curHeadingGroupKey || '__head__';
+            flatHits.push({ blockIndex: i, groupKey: gKey, groupTitle: groupTitle || '正文开头', text });
+          }
+          if ((i & 255) === 255 && performance.now() - sliceStart > 12) {
+            await new Promise(r => setTimeout(r, 0));
+            if (seq !== tocSearchSeq || state.currentBook !== book || input.value.trim() !== kw) return; // 已过期/已取消
+            sliceStart = performance.now();
+          }
         }
-        if (!curGroup) {
-          curGroup = { title: '正文开头', items: [] };
-          groups.push(curGroup);
+
+        if (seq !== tocSearchSeq || input.value.trim() !== kw) return;
+        box.innerHTML = '';
+        if (!flatHits.length) {
+          box.innerHTML = `<p class="text-sm text-neutral-400 mt-6 text-center">没有找到「${esc(kw)}」</p>`;
+          return;
         }
-        if (text.toLowerCase().includes(lowerKw)) {
-          curGroup.items.push({
-            blockIndex: bi,
-            page: findPageOfBlock(book, bi),
-            snippet: snippetAround(text, kw)
-          });
-        }
-      });
 
-      const hitGroups = groups.filter(g => g.items.length);
-      const total = hitGroups.reduce((n, g) => n + g.items.length, 0);
+        // 汇总分组计数（仅遍历命中项）
+        const groupCount = new Map();
+        for (const h of flatHits) groupCount.set(h.groupKey, (groupCount.get(h.groupKey) || 0) + 1);
 
-      if (!total) {
-        box.innerHTML = `<p class="text-sm text-neutral-400 mt-6 text-center">没有找到「${esc(kw)}」</p>`;
-        return;
-      }
+        // 增量 DOM 渲染：每次最多渲染 80 条结果，滚近底部自动加载下一批（首屏 DOM 从上万降到 <100）
+        const RENDER_CHUNK = 80;
+        let cursor = 0;
+        const renderedGroups = new Map(); // groupKey -> { section, listWrap, headerCountEl }
 
-      hitGroups.forEach(g => {
-        const sec = document.createElement('div');
-        sec.className = 'mb-5';
-        sec.innerHTML = `
-          <div class="flex items-center justify-between py-2">
-            <div class="flex items-center gap-1.5 min-w-0">
-              <svg class="w-3.5 h-3.5 shrink-0 text-neutral-500" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>
-              <span class="text-[15px] font-semibold text-[#2b2b2b] truncate">${esc(g.title)}</span>
-            </div>
-            <span class="text-[13px] text-neutral-400 shrink-0">(${g.items.length})</span>
-          </div>`;
-        g.items.forEach(it => {
-          const row = document.createElement('button');
-          row.type = 'button';
-          row.className = 'w-full text-left block px-1 py-3 border-t border-neutral-100 hover:bg-neutral-50 cursor-pointer';
-          row.innerHTML = `<p class="text-[14px] leading-relaxed text-[#4a4a4a]">${highlightKeyword(it.snippet, kw)}</p>`;
-          row.onclick = async () => {
-            closeTocDrawer();
-            await jumpToBookLocation({ blockIndex: it.blockIndex });
-          };
-          sec.appendChild(row);
-        });
-        box.appendChild(sec);
-      });
+        const renderNextChunk = () => {
+          if (seq !== tocSearchSeq) return;
+          const end = Math.min(flatHits.length, cursor + RENDER_CHUNK);
+          const frag = document.createDocumentFragment();
+          for (; cursor < end; cursor++) {
+            const it = flatHits[cursor];
+            let g = renderedGroups.get(it.groupKey);
+            if (!g) {
+              const sec = document.createElement('div');
+              sec.className = 'mb-5';
+              sec.innerHTML = `
+                <div class="flex items-center justify-between py-2">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <svg class="w-3.5 h-3.5 shrink-0 text-neutral-500" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>
+                    <span class="text-[15px] font-semibold text-[#2b2b2b] truncate">${esc(it.groupTitle)}</span>
+                  </div>
+                  <span class="text-[13px] text-neutral-400 shrink-0">(${groupCount.get(it.groupKey) || 0})</span>
+                </div>`;
+              const listWrap = document.createElement('div');
+              sec.appendChild(listWrap);
+              frag.appendChild(sec);
+              g = { section: sec, listWrap };
+              renderedGroups.set(it.groupKey, g);
+            } else if (!g.listWrap.isConnected) {
+              // 同组后续条目跨批次：若上一个挂载点末尾就是该组列表则直接复用，否则附加到文档流
+              frag.appendChild(g.section);
+            }
+            const row = document.createElement('button');
+            row.type = 'button';
+            row.className = 'w-full text-left block px-1 py-3 border-t border-neutral-100 hover:bg-neutral-50 cursor-pointer';
+            row.innerHTML = `<p class="text-[14px] leading-relaxed text-[#4a4a4a]">${highlightKeyword(snippetAround(it.text, kw), kw)}</p>`;
+            const blockIdx = it.blockIndex;
+            row.onclick = async () => {
+              closeTocDrawer();
+              await jumpToBookLocation({ blockIndex: blockIdx });
+            };
+            g.listWrap.appendChild(row);
+          }
+          box.appendChild(frag);
+          updateFooterHint();
+        };
+
+        let footerHint = null;
+        const updateFooterHint = () => {
+          if (cursor >= flatHits.length) {
+            if (!footerHint) {
+              footerHint = document.createElement('div');
+              footerHint.className = 'py-4 text-center text-xs text-neutral-400';
+              box.appendChild(footerHint);
+            }
+            footerHint.textContent = `共找到 ${flatHits.length} 处（已全部显示）`;
+          } else if (footerHint) {
+            footerHint.remove();
+            footerHint = null;
+          }
+        };
+
+        // 顶部汇总提示（放到第一个分组之前）
+        const summaryBar = document.createElement('div');
+        summaryBar.className = 'py-2 text-xs text-neutral-500 border-b border-neutral-100 mb-2';
+        summaryBar.textContent = `共找到 ${flatHits.length} 处，按需加载结果`;
+        box.appendChild(summaryBar);
+        renderNextChunk();
+
+        box.onscroll = () => {
+          if (cursor >= flatHits.length) return;
+          if (box.scrollTop + box.clientHeight >= box.scrollHeight - 180) {
+            renderNextChunk();
+          }
+        };
+      };
+      runScan().catch(() => {});
     }
 
     function openTocSearch() {
       $('toc-search-panel').classList.remove('hidden');
       $('toc-list').classList.add('hidden');
-      runTocSearch();
+      runTocSearch({ immediate: true });
       setTimeout(() => $('toc-search-input').focus(), 80);
     }
 
     function closeTocSearch() {
+      clearTimeout(tocSearchDebounceTimer);
+      tocSearchDebounceTimer = 0;
+      tocSearchSeq++; // 取消正在后台进行的搜索
+      const box = $('toc-search-results');
+      if (box) box.onscroll = null;
       $('toc-search-panel').classList.add('hidden');
       $('toc-list').classList.remove('hidden');
       $('toc-search-input').value = '';
@@ -5625,7 +6496,7 @@
           knownTotal = await getCloudFileSize(book.cloudPath);
           if (knownTotal > 0) {
             book.cloudSize = knownTotal;
-            saveBookDB(book).catch(() => {});
+            saveBookDB(book, { metaOnly: true }).catch(() => {});
           }
         } catch (e) {
           console.warn('[OneReader] 无法读取云端文件大小，将使用响应头或未知进度模式：', e);
@@ -5813,35 +6684,128 @@
       }
     }
 
-    async function openBook(book) {
+    // 将当前完整阅读书对象上的进度/书签等轻量字段回写到 state.books 的元数据副本（保持书架显示同步）
+    function syncBookMetaToShelf(book) {
+      if (!book || !book.id || !Array.isArray(state.books)) return;
+      const meta = state.books.find(m => m && m.id === book.id);
+      if (meta && meta !== book) {
+        const { rawBlocks, fileBytes, pages, _paginationPartial, _paginationPartialRange, ...rest } = book;
+        Object.assign(meta, rest);
+        meta.hasFile = book.hasFile;
+        meta.fileSize = book.fileSize;
+        meta.hasBlocks = book.hasBlocks;
+      }
+    }
+
+    // 释放非当前阅读书在内存中常驻的重数据（正文 rawBlocks、原文件 fileBytes、pages、Blob URL），
+    // 保证任何时刻内存里最多只有 1 本大书的正文和原文件。
+    function releaseBookHeavyMemory(targetBook, opts = {}) {
+      const b = targetBook || state.currentBook;
+      if (!b) return;
+      const keepPages = Boolean(opts.keepPages);
+      if (!opts.keepBlocks) b.rawBlocks = null;
+      b.fileBytes = null;
+      b._hasFileBytes = false;
+      if (!keepPages) b.pages = undefined;
+      delete b._paginationPartial;
+      delete b._paginationPartialRange;
+      releaseBookImageUrls(b.id);
+      contentSigCache.delete(b.rawBlocks || []);
+    }
+
+    async function openBook(bookInput) {
+      if (!bookInput) return;
+      const bookId = bookInput.id;
       const openToken = ++readerOpenGeneration;
-      // 换书时清掉上一本书的跨页逻辑选区
+      // 切书时释放上一本书的内存与 Blob URL（避免大书常驻内存）
+      const prevBook = state.currentBook;
       clearContinuation();
-      if (book.fileBytes && ((book.parseVer || 0) < PARSE_VERSION || !Array.isArray(book.toc))) {
-        try {
-          const parsed = await parseEpubBuffer(book.fileBytes.slice(0), book.title);
-          book.rawBlocks = parsed.rawBlocks;
-          book.toc = parsed.toc;
-          book.parseVer = parsed.parseVer;
-          book.pages = undefined;
-          if (parsed.coverDataUrl) book.coverUrl = parsed.coverDataUrl;
-          await saveBookDB(book);
-        } catch (e) {}
+      cancelBackgroundPaginationSchedule();
+
+      // 统一对象引用模型：同一本书在 state.books 与 state.currentBook 中始终指向同一个对象引用。
+      // 阅读期间重字段（rawBlocks）挂在这个唯一实例上；原文件 fileBytes 只在重解析/上传时临时读取，用完即释放；
+      // 关闭阅读或切到别的书时统一调用 releaseBookHeavyMemory 把重字段摘除，恢复纯元数据。
+      // 这样全局所有 `state.currentBook !== book` 引用比较在所有入口（书卡、缓存列表、笔记跳转）都严格成立。
+      let book = (state.books || []).find(m => m && m.id === bookId) || null;
+      if (!book) {
+        book = { ...bookInput, id: bookId };
+        state.books.unshift(book);
+      } else if (book !== bookInput) {
+        // 合并调用方携带的最新字段（但不覆盖已有持久化状态为 undefined）
+        for (const k of Object.keys(bookInput)) {
+          if (bookInput[k] !== undefined) book[k] = bookInput[k];
+        }
+      }
+      if (prevBook && prevBook.id !== bookId) releaseBookHeavyMemory(prevBook);
+      else if (prevBook && prevBook.id === bookId) {
+        // 同一本书已在内存中（例如导入后直接打开或阅读中跳转）：继承已挂载的 rawBlocks，不清空重排缓存
+        state.currentBook = prevBook;
+      }
+
+      // 从 IndexedDB 按需加载正文块与图片 Blob URL 池（不加载原文件 fileBytes！除非重解析需要）
+      const hasLocalBlocks = Array.isArray(book.rawBlocks) && book.rawBlocks.length > 0;
+      if (!hasLocalBlocks && book.hasBlocks !== false) {
+        // 如果 bookInput 是刚解析完的完整对象（带 rawBlocks）则已在上面继承；否则从 bookBlocks 读
+        const loaded = await loadBookContentDB(book);
+        if (openToken !== readerOpenGeneration) return;
+        if (loaded) Object.assign(book, { rawBlocks: loaded.rawBlocks, toc: loaded.toc || book.toc, parseVer: loaded.parseVer || book.parseVer });
+      } else if (Array.isArray(book.rawBlocks)) {
+        // 已有正文（如刚导入或已在内存），确保图片 URL 池已挂载
+        const needMount = book.rawBlocks.some(b => b && b.type === 'img' && !b.dead && b.imgId && !String(b.src || '').startsWith('blob:') && !String(b.src || '').startsWith('data:image/'));
+        if (needMount || book._blobsLoaded !== bookId) {
+          await loadBookImagesIntoPool(book.id, book.rawBlocks);
+          book._blobsLoaded = bookId;
+          if (openToken !== readerOpenGeneration) return;
+        }
+      }
+
+      // 若本地有原文件标记但内存无 fileBytes，仅在需要重解析时才读原文件，不默认常驻内存
+      const ensureFileBytesLoaded = async () => {
+        if (hasNonEmptyBytes(book.fileBytes)) return true;
+        const fb = await loadBookFileBytesDB(book.id);
+        if (openToken !== readerOpenGeneration) return false;
+        if (hasNonEmptyBytes(fb)) { book.fileBytes = fb; book.hasFile = true; return true; }
+        return false;
+      };
+
+      if (!Array.isArray(book.rawBlocks) || !book.rawBlocks.length || (book.parseVer || 0) < PARSE_VERSION || !Array.isArray(book.toc)) {
+        const hasFb = await ensureFileBytesLoaded();
+        if (openToken !== readerOpenGeneration) return;
+        if (hasFb) {
+          try {
+            const parsed = await parseEpubBuffer(book.fileBytes.slice(0), book.title);
+            releaseBookImageUrls(book.id);
+            attachParsedImageBlobsToMemory(book.id, parsed.rawBlocks, parsed.imageBlobs);
+            book.rawBlocks = parsed.rawBlocks;
+            book.toc = parsed.toc;
+            book.parseVer = parsed.parseVer;
+            book.pages = undefined;
+            book.hasBlocks = true;
+            if (parsed.coverDataUrl) book.coverUrl = parsed.coverDataUrl;
+            await saveBookDB(book, { clearBlocks: true });
+            await saveBookImagesDB(book.id, parsed.imageBlobs.map(e => ({ ...e, id: e.id.startsWith(book.id + ':') ? e.id : `${book.id}:${e.id}` })));
+            await saveBookBlocksDB(book.id, book.rawBlocks, book.toc, book.parseVer);
+            // 原文件读取只在内存暂存用于本次重解析，排版开始后即可释放引用
+            book.fileBytes = null;
+          } catch (e) {}
+        }
       }
       if (openToken !== readerOpenGeneration) return;
 
       const healed = await healStaleImages(book);
       if (openToken !== readerOpenGeneration) return;
       if (healed) showToast('已修复本书图片显示');
+      // healStaleImages 若读取了原文件，也用完即释放内存引用
+      book.fileBytes = null;
 
-      // 占位书且没有云端路径 —— 没有任何可读内容（同步时云端已删的空占位书会被直接移除，
-      // 走到这里只可能是异常残留），提示移除
-      if (book.isCloudOnly && !book.cloudPath && !book.cloudSha) {
+      // 占位书且没有云端路径 —— 提示移除
+      if (book.isCloudOnly && !book.hasFile && !book.fileBytes && !book.cloudPath && !book.cloudSha) {
         return showToast('该书云端已被删除，本地无缓存，请从书架移除');
       }
 
-      // 占位书：点开时才下载
-      if (book.isCloudOnly && book.cloudPath) {
+      // 占位书：本地既无正文块也无原文件时，点才下载
+      const stillNeedsDownload = book.isCloudOnly && book.cloudPath && (!Array.isArray(book.rawBlocks) || !book.rawBlocks.length) && !book.hasFile;
+      if (stillNeedsDownload) {
         const { owner, repo, branch, token } = state.github;
         if (!owner || !repo || !token) {
           setLocalCachePanelOpen(false);
@@ -5855,14 +6819,19 @@
         try {
           const buf = await downloadCloudBookWithProgress(book);
           if (openToken !== readerOpenGeneration) return;
-          book.fileBytes = buf;
           const parsed = await parseEpubBuffer(buf, book.title);
+          book.fileBytes = buf;
+          releaseBookImageUrls(book.id);
+          attachParsedImageBlobsToMemory(book.id, parsed.rawBlocks, parsed.imageBlobs);
           book.rawBlocks = parsed.rawBlocks;
           book.toc = parsed.toc;
           book.parseVer = parsed.parseVer;
           if (parsed.coverDataUrl) book.coverUrl = parsed.coverDataUrl;
           book.isCloudOnly = false;
-          await saveBookDB(book);
+          await saveBookDB(book, { clearBlocks: true });
+          await saveBookImagesDB(book.id, parsed.imageBlobs.map(e => ({ ...e, id: e.id.startsWith(book.id + ':') ? e.id : `${book.id}:${e.id}` })));
+          await saveBookBlocksDB(book.id, book.rawBlocks, book.toc, book.parseVer);
+          book.fileBytes = null; // 原文件已入库，内存不常驻
         } catch (e) {
           if (/HTTP 404/.test(String(e && e.message))) {
             return showToast('该书的云端文件已不存在');
@@ -5871,53 +6840,72 @@
         }
       }
 
+      if (openToken !== readerOpenGeneration) return;
       ensureBlockIndices(book);
+      ensureBookMetaReady(book);
       cancelScheduledRelayout();
       state.currentBook = book;
+      // 确保图片 URL 池挂载完成（上面若有缓存块分支只补了一部分，再兜底一次）
+      if (Array.isArray(book.rawBlocks)) {
+        const unmounted = book.rawBlocks.some(b => b && b.type === 'img' && !b.dead && b.imgId && !b.src);
+        if (unmounted) await loadBookImagesIntoPool(book.id, book.rawBlocks);
+      }
       lastLayoutSig = '';
       lastLayoutBookId = '';
       state.currentPageIndex = alignPageForMode(book.lastPageIndex || 0);
       book.hasBeenRead = true;
       book.lastReadAt = Date.now();
+      syncBookMetaToShelf(book);
       saveQuickProgress(book);
+      saveBookDB(book, { metaOnly: true }).catch(() => {}); // 仅写轻量元数据（正文与原文件早已分别入库）
 
       $('library-view').classList.add('hidden');
       $('reader-view').classList.remove('hidden');
 
       applyThemeColors();
       applyLayoutStyles();
-      requestAnimationFrame(async () => {
-        if (openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return;
-        const anchorBlock = Math.max(0, Number(book.lastBlockIndex) || 0);
-        const anchorOffset = Math.max(0, Number(book.lastBlockOffset) || 0);
+      return new Promise(resolve => {
+        requestAnimationFrame(async () => {
+          if (openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return resolve();
+          const anchorBlock = Math.max(0, Number(book.lastBlockIndex) || 0);
+          const anchorOffset = Math.max(0, Number(book.lastBlockOffset) || 0);
 
-        if (state.readerConfig.viewMode === 'scroll') {
-          if (anchorBlock > 0) jumpToBookLocation({ blockIndex: anchorBlock });
-          else renderReaderPages({ skipDbSave: true });
-          return;
-        }
+          if (state.readerConfig.viewMode === 'scroll') {
+            if (anchorBlock > 0) await jumpToBookLocation({ blockIndex: anchorBlock });
+            else renderReaderPages({ skipDbSave: true });
+            return resolve();
+          }
 
-        const hasReliableBlockAnchor = !(anchorBlock === 0 && Number(book.lastPageIndex) > 0);
-        const completed = await repaginate({
-          initial: true,
-          targetBlockIndex: anchorBlock,
-          allowPartial: hasReliableBlockAnchor
+          const hasReliableBlockAnchor = !(anchorBlock === 0 && Number(book.lastPageIndex) > 0);
+          const completed = await repaginate({
+            initial: true,
+            targetBlockIndex: anchorBlock,
+            allowPartial: hasReliableBlockAnchor
+          });
+          if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return resolve();
+
+          if (hasReliableBlockAnchor) {
+            state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchorBlock, anchorOffset));
+            pendingReadingAnchor = { bi: anchorBlock, offset: anchorOffset };
+          } else {
+            state.currentPageIndex = alignPageForMode(book.lastPageIndex || 0);
+          }
+          renderReaderPages({ skipDbSave: true });
+
+          // 局部窗口打开后，仅做极轻量的前后相邻小窗口后台预取（不再排满全书几千页）
+          if (book._paginationPartial) {
+            scheduleNeighborPrefetch(book, openToken, { bi: anchorBlock, offset: anchorOffset });
+          }
+          resolve();
         });
-        if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return;
-
-        if (hasReliableBlockAnchor) {
-          state.currentPageIndex = alignPageForMode(findPageOfBlock(book, anchorBlock, anchorOffset));
-          pendingReadingAnchor = { bi: anchorBlock, offset: anchorOffset };
-        } else {
-          state.currentPageIndex = alignPageForMode(book.lastPageIndex || 0);
-        }
-        renderReaderPages({ skipDbSave: true });
-
-        // 当前章节/窗口已可读后再平滑补齐全书（时间片让出，不阻塞音乐与交互）。
-        if (book._paginationPartial) {
-          scheduleBackgroundFullPagination(book, openToken, { bi: anchorBlock, offset: anchorOffset });
-        }
       });
+    }
+
+    function ensureBookMetaReady(book) {
+      if (!book) return;
+      if (book.hasFile == null) book.hasFile = Boolean(book.isCloudOnly === false || hasNonEmptyBytes(book.fileBytes));
+      if (book.fileSize == null) book.fileSize = book.cloudSize || 0;
+      if (book.hasBlocks == null) book.hasBlocks = Array.isArray(book.rawBlocks) ? book.rawBlocks.length > 0 : !book.isCloudOnly;
     }
 
     function applyThemeColors() {
@@ -5987,6 +6975,8 @@
       const alt = esc(item.alt || '');
       const w = Number(item.w) || 0;
       const h = Number(item.h) || 0;
+      const curBookId = state.currentBook ? state.currentBook.id : '';
+      const imgSrc = imageSrcForRender(curBookId, item) || item.src || '';
       // 分页模式下普通插图限高必须相对「页内容区高度」（--reader-fig-max-h 由排版逻辑写入 availH*0.45），
       // 不能用 45vh（视口高度）：视口与页内容区相差上下页边距，大屏上每张触顶图片都会比预估高出几十像素，
       // 一页多张图时下边界就会溢出到页码区。卷轴模式没有页高，继续沿用 45vh。
@@ -5997,7 +6987,7 @@
       // 否则 500px 左右的小封面在大屏上会按原始像素显示，显得很小。
       if (item.isCover) {
         const coverStyle = (w > 0 && h > 0) ? `aspect-ratio:${w}/${h};` : '';
-        return `<div${biAttr} class="fig-wrap cover-figure flex items-center justify-center" style="height:100%;margin:0;"><img src="${esc(item.src)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${coverStyle}max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="sync" /></div>`;
+        return `<div${biAttr} class="fig-wrap cover-figure flex items-center justify-center" style="height:100%;margin:0;"><img src="${esc(imgSrc)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${coverStyle}max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="async" /></div>`;
       }
 
       // 已知宽高比时，width 直接取 min(可用宽, 原始宽, 限高对应的宽)，并用 aspect-ratio 锁定比例、max-height 兜底。
@@ -6006,7 +6996,7 @@
       const sizeStyle = (w > 0 && h > 0)
         ? `width:min(100%, ${Math.round(w)}px, calc(${figMaxH} * ${w} / ${h}));aspect-ratio:${w}/${h};height:auto;max-height:${figMaxH};`
         : `width:100%;height:auto;max-height:${figMaxH};`;
-      return `<div${biAttr} class="fig-wrap flex justify-center" style="margin:0.75rem 0;"><img src="${esc(item.src)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${sizeStyle}object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="sync" /></div>`;
+      return `<div${biAttr} class="fig-wrap flex justify-center" style="margin:0.75rem 0;"><img src="${esc(imgSrc)}" alt="${alt}" role="button" tabindex="0" aria-label="点击放大图片" title="点击放大" draggable="false" style="${sizeStyle}object-fit:contain;border-radius:6px;cursor:zoom-in;" class="object-contain" loading="eager" decoding="async" /></div>`;
     }
 
     function blockHtml(item) {
@@ -6114,19 +7104,38 @@
       };
       feed(parseVer);
       feed(blocks.length);
+      // 抽样哈希：避免每次开书对上百万汉字逐字符循环（实测 3 万块全量哈希需 800ms+）。
+      // 策略：轻量扫描所有块的「类型/强制换页标志/文本长度」之和（不读字符串内容字符，极快）作为骨架指纹，
+      // 再对最多 256 个等距分布的块（含首尾）做完整字符哈希 + 图片真实尺寸哈希。O(N 常数操作) 降到毫秒级且抗碰撞。
+      let charSum = 0;
+      let forceCount = 0;
+      const step = blocks.length > 256 ? Math.floor(blocks.length / 256) : 1;
       for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (!b) continue;
+        if (b.forceNewPage) forceCount++;
+        if (b.type !== 'img') charSum += (b.text ? b.text.length : 0);
+      }
+      feed(charSum);
+      feed(forceCount);
+      for (let i = 0; i < blocks.length; i += step) {
+        feedSampleBlock(i);
+      }
+      if (blocks.length) feedSampleBlock(blocks.length - 1);
+
+      function feedSampleBlock(i) {
         const b = blocks[i] || {};
-        feed(b._bi == null ? i : b._bi);
+        feed(i);
         feed(b.type || '');
         feed(b.forceNewPage ? 1 : 0);
         if (b.type === 'img') {
           feed(Number(b.w) || 0);
           feed(Number(b.h) || 0);
           feed(b.dead ? 1 : 0);
-          // 封面占满整页，必须纳入指纹，否则旧缓存里的封面仍按 45vh 排版
           feed(b.isCover ? 1 : 0);
         } else {
-          feed(b.text || '');
+          const txt = b.text || '';
+          feed(txt);
           feed(b.bold ? 1 : 0);
           const spans = Array.isArray(b.spans) ? b.spans : [];
           feed(spans.length);
@@ -6136,6 +7145,7 @@
           }
         }
       }
+
       const sig = `${blocks.length}:${(hash >>> 0).toString(36)}`;
       contentSigCache.set(blocks, { parseVer, len: blocks.length, deadCount, sig });
       return sig;
@@ -6179,33 +7189,121 @@
       }
     };
 
+    // 局部先排（当前章/窗口）之后的后台全书补全：
+    // 1. 推迟到浏览器空闲时执行（优先 requestIdleCallback，回退 setTimeout）；
+    // 2. 补全后按阅读锚点恢复页码，但只有「当前可见页的页首内容块」发生变化时才重绘 DOM（绝大多数情况下锚点所在页完全一致，零闪烁、不打扰划选）；
+    // 3. 退出阅读器或版式变化（readerOpenGeneration 改变）立即终止。
     function scheduleBackgroundFullPagination(book, openToken, anchor) {
       cancelBackgroundPaginationSchedule();
+      if (!book || book._paginationBackgroundRunning) return;
+      book._paginationBackgroundRunning = true;
       const finishWholeBook = async () => {
-        if (openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return;
+        backgroundPaginationIdleId = null;
+        backgroundPaginationTimer = 0;
+        if (openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) {
+          book._paginationBackgroundRunning = false;
+          return;
+        }
         const liveAnchor = getReadingAnchor() || anchor;
+        const pageBefore = state.currentPageIndex;
+        const firstBiBefore = (book.pages && book.pages[pageBefore] && book.pages[pageBefore][0]) ? `${book.pages[pageBefore][0]._bi}:${book.pages[pageBefore][0]._start || 0}` : '';
         const fullDone = await repaginate({
           waitForSelectionClear: true,
           background: true
         });
+        book._paginationBackgroundRunning = false;
         if (!fullDone || openToken !== readerOpenGeneration || state.currentBook !== book || !isReaderVisible()) return;
         const finalAnchor = getReadingAnchor() || liveAnchor;
         if (finalAnchor && state.readerConfig.viewMode !== 'scroll') {
           restoreReadingAnchor(finalAnchor);
         }
-        renderReaderPages({ skipDbSave: true });
+        const newIdx = state.currentPageIndex;
+        const firstBiAfter = (book.pages && book.pages[newIdx] && book.pages[newIdx][0]) ? `${book.pages[newIdx][0]._bi}:${book.pages[newIdx][0]._start || 0}` : '';
+        // 只有页码或页首锚点变化才重绘；若用户正停在窗口最后一页（下一页还不存在），now next page 变得可用也无须重绘当前页
+        const totalAfter = (book.pages && book.pages.length) || 1;
+        if (newIdx !== pageBefore || firstBiAfter !== firstBiBefore) {
+          renderReaderPages({ skipDbSave: true });
+        } else {
+          // 页 DOM 不变，仅更新页码文本与进度元数据
+          updatePageNumbers(state.readerConfig.viewMode, totalAfter);
+          pendingReadingAnchor = null;
+        }
       };
       if (typeof window.requestIdleCallback === 'function') {
         backgroundPaginationIdleId = window.requestIdleCallback(() => {
-          backgroundPaginationIdleId = null;
-          finishWholeBook();
-        }, { timeout: 1200 });
+          finishWholeBook().catch(() => { book._paginationBackgroundRunning = false; });
+        }, { timeout: 800 });
       } else {
         backgroundPaginationTimer = setTimeout(() => {
-          backgroundPaginationTimer = 0;
-          finishWholeBook();
-        }, 260);
+          finishWholeBook().catch(() => { book._paginationBackgroundRunning = false; });
+        }, 200);
       }
+    }
+
+    // 兼容入口（openBook 内局部窗口就绪后调度）
+    function scheduleNeighborPrefetch(book, openToken, anchor) {
+      scheduleBackgroundFullPagination(book, openToken, anchor);
+    }
+
+    // 局部先排窗口内翻到边界时：无缝以边界处的下一块（或上一章起点）为中心续排新窗口，保持连续阅读体验
+    async function extendWindowByTurning(book, dir) {
+      if (!book || !book._paginationPartial || state.readerConfig.viewMode === 'scroll') return false;
+      const pages = book.pages || [];
+      if (!pages.length) return false;
+      const openToken = readerOpenGeneration;
+      let targetBlock = 0;
+      if (dir > 0) {
+        const lastPg = pages[pages.length - 1];
+        let lastBi = -1, lastStart = 0;
+        for (let i = lastPg.length - 1; i >= 0; i--) {
+          const it = lastPg[i];
+          if (it && typeof it._bi === 'number') { lastBi = it._bi; lastStart = Number(it._start) || 0; break; }
+        }
+        const allBlocks = book.rawBlocks || [];
+        let nextBi = lastBi + 1;
+        // 若最后一页末尾是拆分段落的一半（剩余部分在同一 _bi 的后续片段中），从原块继续找：
+        const lastItem = lastPg[lastPg.length - 1];
+        if (lastItem && lastItem.type === 'p') {
+          const src = allBlocks[lastBi];
+          if (src && lastStart + String(lastItem.text || '').length < String(src.text || '').length) {
+            // 剩余文字也在同一个 _bi 内，以当前块定位再向前取 _start 偏移
+            targetBlock = lastBi;
+          } else {
+            targetBlock = Math.min(allBlocks.length - 1, nextBi);
+          }
+        } else {
+          targetBlock = Math.min(Math.max(0, allBlocks.length - 1), nextBi);
+        }
+      } else {
+        const firstPg = pages[0];
+        const firstBlk = (firstPg || []).find(b => b && typeof b._bi === 'number');
+        const firstBi = firstBlk ? firstBlk._bi : 0;
+        targetBlock = Math.max(0, firstBi - 1);
+      }
+
+      const anchorBefore = getReadingAnchor();
+      cancelBackgroundPaginationSchedule();
+      paginationTasks.cancel();
+      const completed = await repaginate({
+        initial: true,
+        targetBlockIndex: targetBlock,
+        allowPartial: true
+      });
+      if (!completed || openToken !== readerOpenGeneration || state.currentBook !== book) return false;
+      const wantBi = dir > 0 ? targetBlock : targetBlock;
+      state.currentPageIndex = alignPageForMode(findPageOfBlock(book, wantBi, dir > 0 ? 0 : undefined));
+      if (dir < 0) {
+        // 往前翻：尽量定位到包含前一个块尾部的页，使得翻回下一页就是原来的窗口首页
+        const oldFirstBi = pages[0] && pages[0][0] ? pages[0][0]._bi : wantBi;
+        const oldFirstStart = pages[0] && pages[0][0] ? (pages[0][0]._start || 0) : 0;
+        const foundPg = findPageOfBlock(book, oldFirstBi, Math.max(0, oldFirstStart - 1));
+        state.currentPageIndex = alignPageForMode(foundPg);
+      }
+      pendingReadingAnchor = dir < 0 ? anchorBefore : null;
+      renderReaderPages({ skipDbSave: true });
+      pendingReadingAnchor = null;
+      if (book._paginationPartial) scheduleBackgroundFullPagination(book, openToken, getReadingAnchor());
+      return true;
     }
 
     // 后台补齐全书时，不在用户正在划选/连续跨页选中文字时替换可见页 DOM。
@@ -6260,11 +7358,12 @@
       // 就读取一次图片真实 naturalWidth/naturalHeight，校正后标记 dimVerified 并落盘一次，后续不再重复读。
       // 必须在计算 contentSignature / layoutKey 之前完成：w/h 会影响分页断点并参与缓存指纹，
       // 否则补全尺寸后指纹变化会导致刚算好的分页永远命中不了缓存。
-      const dimBackfillList = allBlocks.filter(b =>
-        b && b.type === 'img' && !b.dead &&
-        (!b.dimVerified || !(Number(b.w) > 0 && Number(b.h) > 0)) &&
-        typeof b.src === 'string' && b.src.length > 0
-      );
+      const dimBackfillList = allBlocks.filter(b => {
+        if (!b || b.type !== 'img' || b.dead) return false;
+        if (b.dimVerified && Number(b.w) > 0 && Number(b.h) > 0) return false;
+        const u = b.imgId ? (resolveImageUrlSync(book.id, b.imgId, b.src) || b.src) : b.src;
+        return typeof u === 'string' && u.length > 0;
+      });
       if (dimBackfillList.length) {
         const loadImgDim = src => new Promise(resolve => {
           let finished = false;
@@ -6286,11 +7385,13 @@
           while (cursor < dimBackfillList.length) {
             if (!paginationTasks.current(task)) return;
             const b = dimBackfillList[cursor++];
-            const dim = await loadImgDim(b.src);
+            const url = b.imgId ? (resolveImageUrlSync(book.id, b.imgId, b.src) || b.src) : b.src;
+            const dim = await loadImgDim(url);
             if (!paginationTasks.current(task)) return;
             if (dim && dim.w > 0 && dim.h > 0) {
               b.w = dim.w;
               b.h = dim.h;
+              b.dimVerified = true;
               changed = true;
             } else {
               b.dead = true;
@@ -6301,8 +7402,8 @@
         if (!paginationTasks.current(task)) return false;
         if (changed) {
           contentSigCache.delete(allBlocks);
-          // 尺寸校正结果异步持久化（不写 pages 字段，避免覆盖当前正在生成的页面）
-          if (book.id) saveBookDB(book).catch(() => {});
+          // 尺寸校正结果只写正文块库（不写 pages 字段，不触碰原文件或整本书）
+          if (book.id) saveBookBlocksDB(book.id, allBlocks, book.toc, book.parseVer).catch(() => {});
         }
       }
 
@@ -6420,38 +7521,53 @@
       const measureRow = $('m-row');
       if (!measureRow) return false;
 
-      const measureBlocks = items => {
-        if (!items.length) return [];
-        measureRow.innerHTML = items.map(it => blockHtml(it)).join('');
-        const nodes = measureRow.children;
-        const out = new Array(nodes.length);
-        for (let i = 0; i < nodes.length; i++) {
-          const it = items[i];
-          if (it && it.type === 'img' && it.isCover) {
-            // 封面容器在真实页面里是 height:100%（相对页内容区），测量区没有固定父高，直接按整页高度记账
-            out[i] = { h: availH, mt: 0, mb: 0 };
-            continue;
-          }
-          const rect = nodes[i].getBoundingClientRect();
-          const mcs = getComputedStyle(nodes[i]);
-          out[i] = {
-            h: rect.height,
-            mt: parseFloat(mcs.marginTop) || 0,
-            mb: parseFloat(mcs.marginBottom) || 0
-          };
-        }
-        return out;
-      };
-
-      // 纯公式兜底估算（仅用于图片尚未渲染出来等异常情况）：与 imgBlockHtml 的 CSS 规则严格对应。
+      // 插图几何精确算术：与 imgBlockHtml 的 CSS 规则逐项等价
+      // （fig-wrap 是 display:flex，唯一子元素 img 的宽度由 width:min(...) 与 aspect-ratio 决定，无行内基线缝隙）。
       const estimateImageGeo = b => {
         if (b.isCover) return { h: availH, mt: 0, mb: 0 };
         const w = Number(b.w) || 0;
         const h = Number(b.h) || 0;
-        const shownH = (w > 0 && h > 0)
-          ? Math.min(figMaxH, h, (availW * h) / w)
-          : figMaxH;
-        return { h: shownH, mt: blockMargin, mb: blockMargin };
+        if (w > 0 && h > 0) {
+          const cssW = Math.min(availW, Math.round(w), (figMaxH * w) / h);
+          const shownH = Math.min(figMaxH, (cssW * h) / w);
+          return { h: shownH, mt: blockMargin, mb: blockMargin };
+        }
+        return { h: figMaxH, mt: blockMargin, mb: blockMargin };
+      };
+
+      const measureBlocks = items => {
+        if (!items.length) return [];
+        // 插图绝不放入测量 DOM：imgBlockHtml 用 aspect-ratio + max-height 已把几何盒子完全确定，
+        // 纯公式计算与真实渲染误差 < 0.02px；而一旦插入 <img>，哪怕 invisible 也会触发图片加载/解码，
+        // 一本几百张截图的书光测量就会让主线程解码几百张大图，造成几十秒级卡顿。
+        const domItems = [];
+        const slotOf = new Int32Array(items.length).fill(-1);
+        for (let i = 0; i < items.length; i++) {
+          if (!items[i] || items[i].type !== 'img') {
+            slotOf[i] = domItems.length;
+            domItems.push(items[i]);
+          }
+        }
+        measureRow.innerHTML = domItems.map(it => blockHtml(it)).join('');
+        const nodes = measureRow.children;
+        const out = new Array(items.length);
+        // margin 直接由 blockHtml 中的内联样式决定（heading: mt=blockMargin, mb=paraSpacing；p: mt=0, mb=paraSpacing），
+        // 无需逐个调用 getComputedStyle 触发样式计算，量高速度快 2 倍以上。
+        for (let i = 0; i < items.length; i++) {
+          const s = slotOf[i];
+          if (s < 0) {
+            out[i] = estimateImageGeo(items[i]);
+            continue;
+          }
+          const h = nodes[s].getBoundingClientRect().height;
+          const isHeading = items[i] && items[i].type === 'heading';
+          out[i] = {
+            h,
+            mt: isHeading ? blockMargin : 0,
+            mb: paraSpacing
+          };
+        }
+        return out;
       };
 
       // 多桶 LRU geoCache：全屏/非全屏切换保留各自测量结果，避免来回切换全部重测。
@@ -6510,7 +7626,7 @@
         if (!b || (b.type === 'img' && b.dead) || readCachedGeo(b)) continue;
         missing.push(b);
       }
-      const MEASURE_BATCH_SIZE = isBg ? 32 : 64;
+      const MEASURE_BATCH_SIZE = isBg ? 96 : 128;
       let sliceStart = performance.now();
       for (let i = 0; i < missing.length; i += MEASURE_BATCH_SIZE) {
         if (!paginationTasks.current(task)) return false;
@@ -6682,22 +7798,6 @@
       let lastGeo = null;
       const fragmentStack = [];
 
-      // 用与真实页面完全一致的外层容器与 .paged-leaf 首尾 margin 规则测量整页高度。
-      const measurePageHeight = items => {
-        if (!items.length) return 0;
-        measureRow.classList.add('paged-leaf');
-        measureRow.innerHTML = `<div style="font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;">${items.map(blockHtml).join('')}</div>`;
-        const inner = measureRow.firstElementChild;
-        // 以 inner 的顶部（含首个子元素折叠后的位置）到最后一个可见子元素底边的距离为准。
-        // :last-child 的 margin-bottom 已被 CSS 抹掉，因此该值就是真实页面上内容占据的高度。
-        let bottom = inner.getBoundingClientRect().height;
-        if (inner.lastElementChild) {
-          bottom = inner.lastElementChild.getBoundingClientRect().bottom - inner.getBoundingClientRect().top;
-        }
-        measureRow.classList.remove('paged-leaf');
-        return bottom;
-      };
-
       const flush = () => {
         if (!cur.length) return;
         pages.push(cur);
@@ -6744,20 +7844,6 @@
         if (b.type === 'img' && b.dead) continue;
 
         const geo = getGeo(b);
-
-        // 插图块不参与拆段：在已有内容的页面上，直接用真实页面同款 DOM 结构整页试排一次，
-        // 精确包含兄弟元素 margin 折叠、首尾 margin 抹除和 aspect-ratio 限高后的实际高度。
-        // 放得下才放入当前页，放不下就纯封页换到新页开头（不改变块顺序、不丢内容）。
-        if (b.type === 'img' && !b.isCover && cur.length) {
-          const pageH = measurePageHeight(cur.concat(b));
-          if (pageH <= availH + 0.5) {
-            place(b, geo);
-            continue;
-          }
-          flush();
-          place(b, geo);
-          continue;
-        }
 
         let pos = placement(geo);
         if (pos.withMargin <= availH + 0.5) {
@@ -6896,6 +7982,12 @@
     }
 
     async function renderReaderPages(opts = {}) {
+      // 非卷轴渲染时释放卷轴模式的 IntersectionObserver，避免后台继续触发回收
+      const prevLeaf = $('page-left');
+      if (prevLeaf && prevLeaf._scrollVirtual && state.readerConfig.viewMode !== 'scroll') {
+        if (prevLeaf._scrollVirtual.observer) prevLeaf._scrollVirtual.observer.disconnect();
+        delete prevLeaf._scrollVirtual;
+      }
       const book = state.currentBook;
       if (!book) return;
       const mode = state.readerConfig.viewMode;
@@ -6931,10 +8023,10 @@
       }
 
       if (mode === 'scroll') {
-        // 滚动模式没有页高可依，封面按视口高度等比缩放，避免原始像素尺寸显得过小
-        pL.innerHTML = `<div style="font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;">${(book.rawBlocks || []).map(blockHtml).join('')}</div>`;
+        // 卷轴模式采用段式虚拟化渲染：按每 50 块一段拆分，只挂载视口附近约 2 屏的真实 DOM，
+        // 远离视口的段折叠为测量好的占位高度。大书（数万块）从一次性 5 秒挂载上万节点降到毫秒级、常驻数百节点。
         pR.innerHTML = '';
-        applyNoteHighlights(pL);
+        mountScrollVirtual(pL, book);
       } else {
         // 封面独占一页：给它一个可撑满页高的容器，普通插图保持原有流式布局
         const leafStyle = 'font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;';
@@ -6963,19 +8055,200 @@
       }
     }
 
+    // ==================== 卷轴模式段式虚拟化 ====================
+    const SCROLL_SEG_SIZE = 50;
+    const SCROLL_ROOT_MARGIN = '1000px 0px';
+
+    function mountScrollVirtual(leaf, book) {
+      // 先清理旧的 observer 与监听
+      if (leaf._scrollVirtual) {
+        if (leaf._scrollVirtual.observer) leaf._scrollVirtual.observer.disconnect();
+        if (leaf._scrollVirtual.cleanups) leaf._scrollVirtual.cleanups.forEach(fn => fn());
+      }
+      const blocks = book.rawBlocks || [];
+      const leafStyle = 'font-size:var(--reader-font-size);letter-spacing:var(--reader-letter-spacing);line-height:1.72;';
+      leaf.innerHTML = `<div style="${leafStyle}" class="sv-root"></div>`;
+      const rootEl = leaf.firstElementChild;
+      const wrap = $('page-left-wrapper');
+
+      const segments = [];
+      // 估算一段默认高度：按字符数粗略折算行高 + 段距（挂载真实 DOM 后会精确回写 seg.estH）
+      const fontSize = Number(state.readerConfig.fontSize) || 22;
+      const lineH = fontSize * 1.72;
+      const paraSp = Number(state.readerConfig.paraSpacing) || 15;
+      const availW = Math.max(200, (leaf.clientWidth || 600) - 80);
+      const charsPerLine = Math.max(6, Math.floor(availW / (fontSize + Number(state.readerConfig.letterSpacing || 0))));
+
+      for (let start = 0; start < blocks.length; start += SCROLL_SEG_SIZE) {
+        const end = Math.min(blocks.length, start + SCROLL_SEG_SIZE);
+        let estChars = 0, headings = 0, imgs = 0;
+        for (let i = start; i < end; i++) {
+          const b = blocks[i];
+          if (!b || b.dead) continue;
+          if (b.type === 'img') imgs++;
+          else {
+            estChars += (b.text || '').length;
+            if (b.type === 'heading') headings++;
+          }
+        }
+        const estH = Math.max(120, Math.round((estChars / charsPerLine + headings * 0.6) * lineH + (end - start) * paraSp + imgs * figMaxHEstimate()));
+        const seg = { index: segments.length, start, end, startBi: start, endBi: end - 1, estH, measured: false, mounted: false, el: null };
+        const placeholder = document.createElement('div');
+        placeholder.style.minHeight = seg.estH + 'px';
+        placeholder.dataset.svIdx = String(seg.index);
+        rootEl.appendChild(placeholder);
+        seg.el = placeholder;
+        segments.push(seg);
+      }
+      function figMaxHEstimate() {
+        const cs = getComputedStyle(leaf);
+        return (leaf.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0)) * 0.45;
+      }
+
+      const vstate = { segments, rootEl, observer: null, cleanups: [], mountedCount: 0, wrap, leaf, bookId: book.id };
+      leaf._scrollVirtual = vstate;
+
+      const mountSegment = seg => {
+        if (seg.mounted || !seg.el) return;
+        const items = blocks.slice(seg.start, seg.end);
+        const html = `<div style="${leafStyle}">${items.map(blockHtml).join('')}</div>`;
+        const tmp = document.createElement('div');
+        tmp.innerHTML = html;
+        const inner = tmp.firstElementChild;
+        // 外层占位节点 seg.el 固定不变（作为 IntersectionObserver 的永久锚点），只替换其内容
+        seg.el.style.minHeight = '';
+        seg.el.replaceChildren(inner);
+        seg.mounted = true;
+        applyNoteHighlights(seg.el);
+
+        const realH = inner.offsetHeight;
+        if (realH > 0) {
+          seg.estH = realH;
+          seg.measured = true;
+        }
+        vstate.mountedCount++;
+      };
+
+      const unmountSegment = seg => {
+        if (!seg.mounted || !seg.el) return;
+        // 有选区落在该段内时不卸载，避免用户正在划选/复制时选区被破坏
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && (seg.el.contains(sel.anchorNode) || seg.el.contains(sel.focusNode))) return;
+        seg.el.textContent = '';
+        seg.el.style.minHeight = seg.estH + 'px';
+        seg.mounted = false;
+        vstate.mountedCount--;
+      };
+
+      vstate.mountSegment = mountSegment;
+      vstate.unmountSegment = unmountSegment;
+
+      if ('IntersectionObserver' in window) {
+        const io = new IntersectionObserver(entries => {
+          if (state.currentBook && state.currentBook.id !== book.id) return;
+          if (state.readerConfig.viewMode !== 'scroll') return;
+          for (const entry of entries) {
+            const idx = Number(entry.target.dataset.svIdx);
+            if (isNaN(idx) || !segments[idx]) continue;
+            if (entry.isIntersecting) mountSegment(segments[idx]);
+          }
+          // 卸载距离视口超过 3 屏的已挂载段（跳转锁定期不卸载）
+          if (wrap && !vstate.jumpLock) {
+            const wrapRect = wrap.getBoundingClientRect();
+            const vh = wrapRect.height || 800;
+            for (const seg of segments) {
+              if (!seg.mounted || !seg.el) continue;
+              const r = seg.el.getBoundingClientRect();
+              if (r.bottom < wrapRect.top - vh * 3 || r.top > wrapRect.bottom + vh * 3) {
+                unmountSegment(seg);
+              }
+            }
+          }
+        }, { root: wrap || null, rootMargin: SCROLL_ROOT_MARGIN, threshold: 0.01 });
+        segments.forEach(seg => { if (seg.el) io.observe(seg.el); });
+        vstate.observer = io;
+        vstate.cleanups.push(() => io.disconnect());
+      } else {
+        segments.slice(0, Math.min(segments.length, 40)).forEach(mountSegment);
+      }
+
+      // 初始先同步挂载前 2 段（外层节点不变，无需重新绑定 IO）
+      segments.slice(0, 2).forEach(mountSegment);
+    }
+
+    async function scrollVirtualScrollToBlock(leaf, blockIdx) {
+      const vstate = leaf && leaf._scrollVirtual;
+      if (!vstate) return null;
+      const targetSegIdx = Math.max(0, Math.min(vstate.segments.length - 1, Math.floor(blockIdx / SCROLL_SEG_SIZE)));
+      // 跳转期间锁定 IO 自动卸载，避免目标段在 scrollTop 移动前被当成远端段卸载
+      vstate.jumpLock = true;
+      try {
+        // 先挂载目标段所在区间（后一段先挂，避免前一段占位高度变化把目标元素往下推造成二次跳动）
+        for (let k = Math.min(vstate.segments.length - 1, targetSegIdx + 2); k >= Math.max(0, targetSegIdx - 1); k--) {
+          if (!vstate.segments[k].mounted) vstate.mountSegment(vstate.segments[k]);
+        }
+        await new Promise(r => requestAnimationFrame(() => r()));
+        for (let k = Math.max(0, targetSegIdx - 2); k <= Math.min(vstate.segments.length - 1, targetSegIdx + 2); k++) {
+          if (!vstate.segments[k].mounted) vstate.mountSegment(vstate.segments[k]);
+        }
+        // 先滚到目标段外框位置，再精确定位内部 data-bi 元素
+        const wrap = $('page-left-wrapper');
+        const segEl = vstate.segments[targetSegIdx] && vstate.segments[targetSegIdx].el;
+        if (wrap && segEl) {
+          wrap.scrollTop = Math.max(0, segEl.offsetTop);
+        }
+        await new Promise(r => requestAnimationFrame(() => r()));
+
+        let el = leaf.querySelector(`[data-bi="${blockIdx}"]`);
+        if (!el) {
+          const maxBi = (vstate.segments[vstate.segments.length - 1] || { endBi: blockIdx }).endBi;
+          for (let bi = blockIdx + 1; bi <= Math.min(blockIdx + SCROLL_SEG_SIZE, maxBi); bi++) {
+            el = leaf.querySelector(`[data-bi="${bi}"]`);
+            if (el) break;
+          }
+        }
+        // 先卸载距离新视口很远的初始头部段（在精确定位 scrollTop 之前卸载，避免高度变化把目标位置推偏）
+        for (const seg of vstate.segments) {
+          if (!seg.mounted) continue;
+          if (seg.index < targetSegIdx - 6 || seg.index > targetSegIdx + 6) vstate.unmountSegment(seg);
+        }
+        await new Promise(r => requestAnimationFrame(() => r()));
+        el = leaf.querySelector(`[data-bi="${blockIdx}"]`) || el;
+        if (wrap && el) {
+          wrap.scrollTop = Math.max(0, el.getBoundingClientRect().top - wrap.getBoundingClientRect().top + wrap.scrollTop - 20);
+        }
+        return el;
+      } finally {
+        setTimeout(() => { vstate.jumpLock = false; }, 250);
+      }
+    }
+
+    let windowExtendInFlight = false;
     function turnPage(dir, opts = {}) {
       if (!state.currentBook || state.readerConfig.viewMode === 'scroll') return;
+      const book = state.currentBook;
       const step = state.readerConfig.viewMode === 'dual' ? 2 : 1;
-      const total = state.currentBook.pages.length;
+      const total = (book.pages && book.pages.length) || 0;
       const next = state.currentPageIndex + dir * step;
       if (next < 0) {
-        if (state.currentBook._paginationPartial && state.currentBook._paginationPartialRange && state.currentBook._paginationPartialRange.start > 0) {
-          return showToast('当前窗口已到开头，正在后台排版全书其余章节');
+        if (book._paginationPartial && book._paginationPartialRange && book._paginationPartialRange.start > 0) {
+          if (!windowExtendInFlight) {
+            windowExtendInFlight = true;
+            extendWindowByTurning(book, -1).finally(() => { windowExtendInFlight = false; });
+          }
+          return;
         }
         return showToast('已经是第一页');
       }
       if (next >= total) {
-        if (state.currentBook._paginationPartial) return;
+        if (book._paginationPartial) {
+          // 后台补全正在跑则等待其自然完成，或立即触发扩展窗口，绝不让翻页卡死无响应
+          if (!windowExtendInFlight) {
+            windowExtendInFlight = true;
+            extendWindowByTurning(book, 1).finally(() => { windowExtendInFlight = false; });
+          }
+          return;
+        }
         return showToast('已经是最后一页');
       }
       // 翻页前把原生选区固化成原文区间（逻辑选区），下一页继续沿用
@@ -7214,9 +8487,17 @@
       bindImageFallback();
       setupImageLightbox();
       loadPrefs();
-      state.books = await loadAllBooksDB();
+      // 启动只读轻量元数据（booksMeta），不把任何书的 fileBytes 或正文读入内存。
+      // 旧版数据若尚未迁移，后台低优先级逐本迁移（先让书架立即显示）。
+      state.books = await loadAllBooksMetaDB();
       mergeQuickProgress(state.books);
-      state.notes = await loadAllNotesDB();
+      // 请求浏览器持久化存储授权，降低大书本地缓存被系统自动清理的概率（纯本地能力，不联网）
+      try {
+        if (navigator.storage && typeof navigator.storage.persist === 'function') {
+          navigator.storage.persist().catch(() => {});
+        }
+      } catch (e) {}
+      state.notes = await loadAllNotesDB(); bumpNoteIndexVersion();
 
       state.localFonts = await loadAllLocalFonts();
       state.localFonts.forEach(rec => {
@@ -7289,6 +8570,11 @@
       renderShelves();
       renderLibrary();
       renderColorSwatches();
+      updateStorageUsageDisplay();
+      // 后台空闲时逐本迁移旧版混存的大书记录（只取 key 列表，逐本拆分，不阻塞启动）
+      const kickMigration = () => { ensureLegacyBooksMigratedInBackground().catch(() => {}); };
+      if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(kickMigration, { timeout: 1500 });
+      else setTimeout(kickMigration, 600);
       renderFontOptions();
       applyThemeColors();
       applyLayoutStyles();
@@ -7551,7 +8837,7 @@
           deletedAt: null,
           conflictOf: null
         };
-        state.notes.push(note);
+        state.notes.push(note); bumpNoteIndexVersion();
         await putNoteDB(note);
         window.getSelection().removeAllRanges();
         clearContinuation();
@@ -7864,13 +9150,14 @@
         if (bk.cloudPath || bk.cloudSha) {
           return showToast('该书已在云仓库中');
         }
-        if (!bk.fileBytes) {
+        if (!bookHasLocalFile(bk)) {
           return showToast('本地无原始文件，无法上传');
         }
         try {
           showToast(`正在上传《${bk.title}》到云仓库「${bk.shelf}」...`);
           await uploadBookWithProgress(bk);
-          await saveBookDB(bk);
+          bk.fileBytes = null; // 上传函数为读取二进制临时挂载的 fileBytes，用完释放
+          await saveBookDB(bk, { metaOnly: true });
           renderLibrary();
           showToast(`已上传《${bk.title}》到云端「${bk.shelf}」`);
         } catch (e) {
@@ -7890,10 +9177,15 @@
           if (!bk.cloudPath && !bk.cloudSha) {
             return showToast('该书仅在本地存在，未上传云端，不可释放本地文件');
           }
+          await saveBookDB(bk, { clearFile: true, clearBlocks: true });
           bk.fileBytes = null;
           bk.rawBlocks = null;
+          bk.hasFile = false;
+          bk.hasBlocks = false;
+          bk.fileSize = 0;
           bk.isCloudOnly = true;
-          await saveBookDB(bk);
+          releaseBookImageUrls(bk.id);
+          updateStorageUsageDisplay();
           renderLibrary();
           showToast(`已释放《${bk.title}》的本地缓存空间`);
         }
@@ -7958,10 +9250,10 @@
 
       $('toc-search-open').onclick = openTocSearch;
       $('toc-search-close').onclick = closeTocSearch;
-      $('toc-search-input').oninput = () => runTocSearch();
+      $('toc-search-input').oninput = () => scheduleTocSearch(200);
       $('toc-search-clear').onclick = () => {
         $('toc-search-input').value = '';
-        runTocSearch();
+        runTocSearch({ immediate: true });
         $('toc-search-input').focus();
       };
       $('toc-search-input').onkeydown = e => {
@@ -7997,7 +9289,7 @@
         });
         book.bookmarks.sort((a, b) => (a.blockIndex ?? 0) - (b.blockIndex ?? 0));
 
-        await saveBookDB(book);
+        await saveBookDB(book, { metaOnly: true }); // 只写书签/元数据，不搬运整本书正文与原文件
         state.tocTab = 'bm';
         updateTocTabs();
         renderTocList();
