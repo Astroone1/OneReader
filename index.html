@@ -3854,11 +3854,12 @@
       if (!existing) {
         note.createdAt = note.createdAt || now;
         note.contentUpdatedAt = now;
-        state.notes.push(note); bumpNoteIndexVersion();
+        state.notes.push(note);
       }
+      bumpNoteIndexVersion();
       await putNoteDB(note);
       closeNoteEditor();
-      if (!$('reader-view').classList.contains('hidden')) renderReaderPages();
+      if (!$('reader-view').classList.contains('hidden')) await renderReaderPages();
       renderNotesBookFilter();
       renderNotes();
       showToast(content ? '已保存笔记' : '已保存为摘抄');
@@ -4153,7 +4154,7 @@
       if (!root) return;
       const book = state.currentBook;
       if (!book) return;
-      const list = notesOfBook(book).filter(n => n.quote && n.quote.length > 0);
+      const list = notesOfBook(book).filter(n => !n.deletedAt && n.quote && n.quote.length > 0);
       if (!list.length) return;
 
       root.querySelectorAll('mark[data-note-id]').forEach(m => {
@@ -4326,10 +4327,11 @@
       if (note) {
         note.deletedAt = Date.now();
         note.updatedAt = note.deletedAt;
+        bumpNoteIndexVersion();
         await putNoteDB(note);
       }
       closeNoteEditor();
-      if (!$('reader-view').classList.contains('hidden')) renderReaderPages();
+      if (!$('reader-view').classList.contains('hidden')) await renderReaderPages();
       renderNotesBookFilter();
       renderNotes();
       showToast('已删除笔记');
